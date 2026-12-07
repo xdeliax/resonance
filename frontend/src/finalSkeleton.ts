@@ -214,3 +214,61 @@ export function harmonicComplexity(amps: ArrayLike<number>): number {
   }
   return clamp(entropy / Math.log(12), 0, 1);
 }
+
+/**
+ * Evaluates seamless 3D spherical rest-space Chladni field:
+ *   (M(x,y) + M(y,z) + M(z,x)) / 3
+ * and its analytical 3D gradient [dF/dx, dF/dy, dF/dz] in one trig pass.
+ */
+export function evaluateChladni3DWithGrad(
+  amps: ArrayLike<number>,
+  x: number,
+  y: number,
+  z: number,
+  out: [number, number, number, number] = [0, 0, 0, 0],
+): [number, number, number, number] {
+  let field = 0;
+  let gx = 0;
+  let gy = 0;
+  let gz = 0;
+  const inv3 = 1 / 3;
+
+  for (let k = 0; k < 12; k += 1) {
+    const a = amps[k] ?? 0;
+    if (Math.abs(a) < 0.008) continue;
+    const [n, m] = CHROMA_MODES[k];
+    const np = n * PI;
+    const mp = m * PI;
+
+    const cnx = Math.cos(np * x);
+    const snx = Math.sin(np * x);
+    const cmx = Math.cos(mp * x);
+    const smx = Math.sin(mp * x);
+
+    const cny = Math.cos(np * y);
+    const sny = Math.sin(np * y);
+    const cmy = Math.cos(mp * y);
+    const smy = Math.sin(mp * y);
+
+    const cnz = Math.cos(np * z);
+    const snz = Math.sin(np * z);
+    const cmz = Math.cos(mp * z);
+    const smz = Math.sin(mp * z);
+
+    const fxy = cnx * cmy - cmx * cny;
+    const fyz = cny * cmz - cmy * cnz;
+    const fzx = cnz * cmx - cmz * cnx;
+
+    const w = a * inv3;
+    field += w * (fxy + fyz + fzx);
+    gx += w * ((-np * snx * cmy + mp * smx * cny) + (-mp * cnz * smx + np * cmz * snx));
+    gy += w * ((-mp * cnx * smy + np * cmx * sny) + (-np * sny * cmz + mp * smy * cnz));
+    gz += w * ((-mp * cny * smz + np * cmy * snz) + (-np * snz * cmx + mp * smz * cnx));
+  }
+
+  out[0] = field;
+  out[1] = gx;
+  out[2] = gy;
+  out[3] = gz;
+  return out;
+}

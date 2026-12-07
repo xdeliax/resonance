@@ -7,7 +7,7 @@ test('ChromaSpringTracker normalizes sum(abs(amp)) = 1, anticipates 100ms ahead,
   try {
     const {
       CHROMA_MODES, ChromaSpringTracker, chladniMode,
-      evaluateChladniField, evaluateChladniGradient, harmonicComplexity,
+      evaluateChladniField, evaluateChladniGradient, evaluateChladni3DWithGrad, harmonicComplexity,
     } = await server.ssrLoadModule('/src/finalSkeleton.ts');
 
     assert.equal(CHROMA_MODES.length, 12);
@@ -64,6 +64,11 @@ test('ChromaSpringTracker normalizes sum(abs(amp)) = 1, anticipates 100ms ahead,
     richChord[11] = 0.25;
     assert.ok(harmonicComplexity(pureTone) < 0.05);
     assert.ok(harmonicComplexity(richChord) > 0.5);
+
+    // 3D rest-space field + analytical gradient at poles and equator remain finite & seamless.
+    const poleOut = evaluateChladni3DWithGrad(amps, 0, 1, 0);
+    const eqOut = evaluateChladni3DWithGrad(amps, Math.SQRT1_2, Math.SQRT1_2, 0);
+    assert.ok(poleOut.every(Number.isFinite) && eqOut.every(Number.isFinite));
   } finally {
     await server.close();
   }
