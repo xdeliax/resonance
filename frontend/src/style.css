@@ -596,6 +596,8 @@ audio { display: none; }
   top: 84px;
   right: clamp(26px, 4.3vw, 68px);
   width: min(350px, calc(100vw - 40px));
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
   z-index: 4;
   border: 1px solid rgba(248, 247, 242, .42);
   background: rgba(4, 7, 11, .90);

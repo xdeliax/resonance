@@ -17,7 +17,12 @@ import { LoomArtwork } from './loomScene';
 import { HorizonArtwork } from './horizonScene';
 import { OpticsArtwork } from './opticsScene';
 import { MonumentArtwork } from './monumentScene';
-import { FinalArtwork, VOID_OUTER_HEX } from './finalScene';
+import {
+  DEFAULT_PLATE_MOTION_TUNABLES,
+  FinalArtwork,
+  VOID_OUTER_HEX,
+  type PlateMotionTunables,
+} from './finalScene';
 
 const TEST_PRESETS = {
   strokes: {
@@ -66,6 +71,7 @@ export default function App() {
   const [coverProfile, setCoverProfile] = useState<CoverVisualProfile | null>(null);
   const [mode, setMode] = useState<'final' | 'monument' | 'optics' | 'horizon' | 'flow04' | 'loom' | 'flow' | 'resonance' | 'physical'>('final');
   const [debugOpen, setDebugOpen] = useState(false);
+  const [plateMotionTunables, setPlateMotionTunables] = useState<PlateMotionTunables>({ ...DEFAULT_PLATE_MOTION_TUNABLES });
   const [playbackClock, setPlaybackClock] = useState({ current: 0, duration: 0 });
   const titleRef = useRef<HTMLHeadingElement>(null);
   const [titleLayout, setTitleLayout] = useState<{ fontSize: number | null; wrap: boolean }>({ fontSize: null, wrap: false });
@@ -175,7 +181,10 @@ export default function App() {
       created.setAudioSource(audioTrackRef.current ?? undefined);
       if (created instanceof Flow04Artwork && audioElementRef.current) created.bindPlayback(audioElementRef.current, () => setAudioPlaying(false));
       created.setAnalysis(analysis);
-      if (created instanceof FinalArtwork) created.setShowFps(debugOpen);
+      if (created instanceof FinalArtwork) {
+        created.setShowFps(debugOpen);
+        created.setPlateMotionTunables(plateMotionTunables);
+      }
       if (created instanceof PhysicalPlateArtwork) created.setPlateParameters(plateParameters);
       created.setSettings(settings);
       created.setPaused(paused);
@@ -203,6 +212,11 @@ export default function App() {
     }
   }, [plateParameters]);
   useEffect(() => { artworkRef.current?.setPaused(paused); }, [paused]);
+  useEffect(() => {
+    if (artworkRef.current instanceof FinalArtwork) {
+      artworkRef.current.setPlateMotionTunables(plateMotionTunables);
+    }
+  }, [plateMotionTunables, mode, profileForRenderer, page]);
   useEffect(() => {
     if (artworkRef.current instanceof FinalArtwork) {
       artworkRef.current.setShowFps(debugOpen);
@@ -775,6 +789,39 @@ export default function App() {
               </label>
               <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
                 <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+              </label>
+              <label>Squash minimum <output>{plateMotionTunables.squashMin.toFixed(2)}</output>
+                <input type="range" min="0.02" max="0.25" step="0.01" value={plateMotionTunables.squashMin} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, squashMin: Number(event.target.value) }))} />
+              </label>
+              <label>Inflate time <output>{plateMotionTunables.inflateBeats.toFixed(1)}b</output>
+                <input type="range" min="0.5" max="4.0" step="0.25" value={plateMotionTunables.inflateBeats} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, inflateBeats: Number(event.target.value) }))} />
+              </label>
+              <label>Deflate time <output>{plateMotionTunables.deflateBeats.toFixed(1)}b</output>
+                <input type="range" min="2.0" max="12.0" step="0.5" value={plateMotionTunables.deflateBeats} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, deflateBeats: Number(event.target.value) }))} />
+              </label>
+              <label>Lookahead <output>{plateMotionTunables.lookaheadBeats.toFixed(1)}b</output>
+                <input type="range" min="0" max="2.0" step="0.25" value={plateMotionTunables.lookaheadBeats} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, lookaheadBeats: Number(event.target.value) }))} />
+              </label>
+              <label>Hysteresis low <output>{plateMotionTunables.hystLow.toFixed(2)}</output>
+                <input type="range" min="0.10" max="0.55" step="0.02" value={plateMotionTunables.hystLow} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, hystLow: Number(event.target.value) }))} />
+              </label>
+              <label>Hysteresis high <output>{plateMotionTunables.hystHigh.toFixed(2)}</output>
+                <input type="range" min="0.30" max="0.85" step="0.02" value={plateMotionTunables.hystHigh} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, hystHigh: Number(event.target.value) }))} />
+              </label>
+              <label>Camera tilt range <output>{plateMotionTunables.cameraTiltRange.toFixed(2)}</output>
+                <input type="range" min="0" max="1.5" step="0.05" value={plateMotionTunables.cameraTiltRange} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, cameraTiltRange: Number(event.target.value) }))} />
+              </label>
+              <label>Diagonal break (B) <output>±{plateMotionTunables.bRange.toFixed(2)}</output>
+                <input type="range" min="0" max="0.45" step="0.02" value={plateMotionTunables.bRange} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, bRange: Number(event.target.value) }))} />
+              </label>
+              <label>Key smoothing <output>{plateMotionTunables.keySmoothingSec.toFixed(1)}s</output>
+                <input type="range" min="0.4" max="4.0" step="0.1" value={plateMotionTunables.keySmoothingSec} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, keySmoothingSec: Number(event.target.value) }))} />
+              </label>
+              <label>Drift speed <output>{plateMotionTunables.driftSpeed.toFixed(2)}x</output>
+                <input type="range" min="0" max="2.0" step="0.1" value={plateMotionTunables.driftSpeed} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, driftSpeed: Number(event.target.value) }))} />
+              </label>
+              <label>Downbeat kick <output>{plateMotionTunables.kickDeg.toFixed(1)}°</output>
+                <input type="range" min="0" max="4.0" step="0.25" value={plateMotionTunables.kickDeg} onChange={(event) => setPlateMotionTunables((t) => ({ ...t, kickDeg: Number(event.target.value) }))} />
               </label>
             </div>
             <div className="canvas-mode-select">

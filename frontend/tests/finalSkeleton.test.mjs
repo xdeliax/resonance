@@ -7,7 +7,7 @@ test('ChromaSpringTracker normalizes sum(abs(amp)) = 1, anticipates 100ms ahead,
   try {
     const {
       CHROMA_MODES, ChromaSpringTracker, chladniMode,
-      evaluateChladniField, evaluateChladniGradient, harmonicComplexity,
+      evaluateChladniField, evaluateChladniGradient, harmonicComplexity, harmonicTension,
     } = await server.ssrLoadModule('/src/finalSkeleton.ts');
 
     assert.equal(CHROMA_MODES.length, 12);
@@ -64,6 +64,15 @@ test('ChromaSpringTracker normalizes sum(abs(amp)) = 1, anticipates 100ms ahead,
     richChord[11] = 0.25;
     assert.ok(harmonicComplexity(pureTone) < 0.05);
     assert.ok(harmonicComplexity(richChord) > 0.5);
+
+    // Step 3: B = 1 keeps x=y diagonal nodal line at zero; B != 1 breaks the diagonal.
+    assert.ok(Math.abs(evaluateChladniField(amps, 0.32, 0.32, 1.0)) < 1e-6, 'B=1 must keep x=y diagonal zero');
+    assert.ok(Math.abs(evaluateChladniField(amps, 0.32, 0.32, 1.25)) > 0.02, 'B!=1 breaks diagonal spine');
+
+    const clashChord = new Float32Array(12);
+    clashChord[0] = 0.5;
+    clashChord[1] = 0.5; // semitone clash
+    assert.ok(harmonicTension(clashChord).tension > harmonicTension(pureTone).tension + 0.4);
   } finally {
     await server.close();
   }

@@ -26,25 +26,25 @@ export const CHROMA_MODES: readonly (readonly [number, number])[] = [
 
 export const PITCH_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
 
-/** Evaluate a single Chladni standing-wave eigenfunction on UV in [0, 1]^2. */
-export function chladniMode(n: number, m: number, x: number, y: number): number {
-  return Math.cos(n * PI * x) * Math.cos(m * PI * y) - Math.cos(m * PI * x) * Math.cos(n * PI * y);
+/** Evaluate a single Chladni standing-wave eigenfunction on UV in [0, 1]^2 with optional symmetry factor B. */
+export function chladniMode(n: number, m: number, x: number, y: number, symmetryB = 1): number {
+  return Math.cos(n * PI * x) * Math.cos(m * PI * y) - symmetryB * Math.cos(m * PI * x) * Math.cos(n * PI * y);
 }
 
 /** Superimpose the 12 chroma-weighted Chladni modes at UV in [0, 1]^2. */
-export function evaluateChladniField(amps: ArrayLike<number>, x: number, y: number): number {
+export function evaluateChladniField(amps: ArrayLike<number>, x: number, y: number, symmetryB = 1): number {
   let sum = 0;
   for (let k = 0; k < 12; k += 1) {
     const a = amps[k] ?? 0;
     if (Math.abs(a) < 1e-5) continue;
     const [n, m] = CHROMA_MODES[k];
-    sum += a * chladniMode(n, m, x, y);
+    sum += a * chladniMode(n, m, x, y, symmetryB);
   }
   return sum;
 }
 
 /** Analytical gradient of the superimposed Chladni field for sand/grain migration along -grad(field). */
-export function evaluateChladniGradient(amps: ArrayLike<number>, x: number, y: number): [number, number] {
+export function evaluateChladniGradient(amps: ArrayLike<number>, x: number, y: number, symmetryB = 1): [number, number] {
   let gx = 0;
   let gy = 0;
   for (let k = 0; k < 12; k += 1) {
@@ -53,8 +53,8 @@ export function evaluateChladniGradient(amps: ArrayLike<number>, x: number, y: n
     const [n, m] = CHROMA_MODES[k];
     const np = n * PI;
     const mp = m * PI;
-    const ddx = -np * Math.sin(np * x) * Math.cos(mp * y) + mp * Math.sin(mp * x) * Math.cos(np * y);
-    const ddy = -mp * Math.cos(np * x) * Math.sin(mp * y) + np * Math.cos(mp * x) * Math.sin(np * y);
+    const ddx = -np * Math.sin(np * x) * Math.cos(mp * y) + symmetryB * mp * Math.sin(mp * x) * Math.cos(np * y);
+    const ddy = -mp * Math.cos(np * x) * Math.sin(mp * y) + symmetryB * np * Math.cos(mp * x) * Math.sin(np * y);
     gx += a * ddx;
     gy += a * ddy;
   }
@@ -213,4 +213,23 @@ export function harmonicComplexity(amps: ArrayLike<number>): number {
     if (p > 1e-5) entropy -= p * Math.log(p);
   }
   return clamp(entropy / Math.log(12), 0, 1);
+}
+
+/**
+ * Harmonic dissonance & chromatic tilt in [0, 1] for breaking the x=y Chladni diagonal (Step 3).
+ * Consonant passages stay near B = 1.0; semitone/tritone clashes & dense harmonies push B toward 1 +/- range.
+ */
+export function harmonicTension(amps: ArrayLike<number>): { tension: number; tilt: number } {
+  let clash = 0;
+  let tilt = 0;
+  for (let k = 0; k < 12; k += 1) {
+    const a = Math.max(0, amps[k] ?? 0);
+    if (a < 1e-5) continue;
+    const semi = Math.max(0, amps[(k + 1) % 12] ?? 0);
+    const tritone = Math.max(0, amps[(k + 6) % 12] ?? 0);
+    clash += a * (semi * 1.45 + tritone * 1.15);
+    tilt += a * Math.cos(((k * 7) % 12) * (PI / 6));
+  }
+  const tension = clamp(harmonicComplexity(amps) * 0.45 + Math.sqrt(clash) * 1.4, 0, 1);
+  return { tension, tilt };
 }
