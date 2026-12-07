@@ -19,6 +19,25 @@ import { OpticsArtwork } from './opticsScene';
 import { MonumentArtwork } from './monumentScene';
 import { FinalArtwork } from './finalScene';
 
+const TEST_PRESETS = {
+  strokes: {
+    title: 'The Adults Are Talking',
+    artist: 'THE STROKES',
+    coverUrl: '/assets/cover1.jpeg',
+    coverAlt: 'The Adults Are Talking cover art',
+    audioUrl: '/assets/strokes-adults-are-talking.mp3',
+    filename: 'strokes-adults-are-talking.mp3',
+  },
+  nirvana: {
+    title: 'Smells Like Teen Spirit',
+    artist: 'NIRVANA',
+    coverUrl: '/assets/nirvana-cover.jpg',
+    coverAlt: 'Nirvana Nevermind cover art',
+    audioUrl: '/assets/nirvana-teen-spirit.mp3',
+    filename: 'nirvana-teen-spirit.mp3',
+  },
+} as const;
+
 const initialSettings: ArtworkSettings = { movement: 1.25, speed: 1, particleSize: 2, mouseForce: 0.2, flowStrength: 0.8, persistence: 0.94, ribbonThickness: 1, audioInfluence: 1.5 };
 const FLOW04_PASSAGE_LEAD_IN = 74;
 
@@ -38,7 +57,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [audioName, setAudioName] = useState<string | null>(null);
-  const [audioArtist, setAudioArtist] = useState('The Strokes');
+  const [audioArtist, setAudioArtist] = useState('THE STROKES');
   const [page, setPage] = useState<'landing' | 'artwork'>(() =>
     window.location.pathname.replace(/\/$/, '') === '/canvas' ? 'artwork' : 'landing');
   const [loadingTrack, setLoadingTrack] = useState(false);
@@ -47,7 +66,8 @@ export default function App() {
   const [coverProfile, setCoverProfile] = useState<CoverVisualProfile | null>(null);
   const [mode, setMode] = useState<'final' | 'monument' | 'optics' | 'horizon' | 'flow04' | 'loom' | 'flow' | 'resonance' | 'physical'>('final');
   const audioFileRef = useRef<File | null>(null);
-  const strokesFileRef = useRef<File | null>(null);
+  const presetFilesRef = useRef<Partial<Record<'strokes' | 'nirvana', File>>>({});
+  const autoLoadedRef = useRef(false);
   const analysisPromiseRef = useRef<Promise<boolean> | null>(null);
   const selectionIdRef = useRef(0);
   const libraryAbortRef = useRef<AbortController | null>(null);
@@ -79,6 +99,45 @@ export default function App() {
       audioTrackRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (page !== 'artwork' || autoLoadedRef.current || audioFileRef.current || selectionIdRef.current > 0) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const loadDefaultStrokes = async () => {
+      const spec = TEST_PRESETS.strokes;
+      setAudioName(spec.title);
+      setAudioArtist(spec.artist);
+      setLoadingTrack(true);
+      try {
+        let file = presetFilesRef.current.strokes ?? null;
+        if (!file) {
+          const response = await fetch(spec.audioUrl, { signal: controller.signal });
+          if (!response.ok) return;
+          const blob = await response.blob();
+          if (cancelled || audioFileRef.current || selectionIdRef.current > 0) return;
+          file = new File([blob], spec.filename, { type: 'audio/mpeg' });
+          presetFilesRef.current.strokes = file;
+        }
+        const track = audioTrackRef.current;
+        if (cancelled || !track || audioFileRef.current || selectionIdRef.current > 0) return;
+        autoLoadedRef.current = true;
+        audioFileRef.current = file;
+        track.load(file);
+        setLoadingTrack(false);
+        await analyzeSelectedAudio(file);
+      } catch {
+        // Ignore abort on StrictMode cleanup or immediate track switch.
+      } finally {
+        if (!cancelled) setLoadingTrack(false);
+      }
+    };
+    void loadDefaultStrokes();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [page]);
 
   useEffect(() => {
     let cancelled = false;
@@ -251,7 +310,6 @@ export default function App() {
     libraryAbortRef.current?.abort();
     analysisPromiseRef.current = null;
     audioFileRef.current = file;
-    strokesFileRef.current = file;
     audioTrackRef.current.load(file);
     setAnalysis(null);
     setAnalyzing(false);
@@ -313,7 +371,8 @@ export default function App() {
     }
   };
 
-  const selectTestPreset = async (preset: 'strokes' | 'nirvana') => {
+  const selectTestPreset = async (preset: 'strokes' | 'nirvana', autoPlay = true) => {
+    const spec = TEST_PRESETS[preset];
     const selectionId = ++selectionIdRef.current;
     libraryAbortRef.current?.abort();
     const controller = new AbortController();
@@ -325,59 +384,47 @@ export default function App() {
     setAudioPlaying(false);
     setHasStarted(false);
     setAudioError(null);
+    setAudioName(spec.title);
+    setAudioArtist(spec.artist);
+    if (coverUrlRef.current.startsWith('blob:')) URL.revokeObjectURL(coverUrlRef.current);
+    coverUrlRef.current = spec.coverUrl;
+    setCoverUrl(spec.coverUrl);
+    setCoverName(spec.coverAlt);
 
-    if (preset === 'strokes') {
-      if (coverUrlRef.current.startsWith('blob:')) URL.revokeObjectURL(coverUrlRef.current);
-      coverUrlRef.current = '/assets/cover1.jpeg';
-      setCoverUrl('/assets/cover1.jpeg');
-      setCoverName('The Adults Are Talking cover art');
-      setAudioArtist('THE STROKES');
-      const saved = strokesFileRef.current;
-      audioFileRef.current = saved;
-      if (saved && audioTrackRef.current) {
-        audioTrackRef.current.load(saved);
-        setAudioName(saved.name.replace(/\.[^.]+$/, ''));
-        await analyzeSelectedAudio(saved);
-      } else {
-        setAudioName(null);
+    let file = presetFilesRef.current[preset] ?? null;
+    if (!file) {
+      setLoadingTrack(true);
+      try {
+        const response = await fetch(spec.audioUrl, { signal: controller.signal });
+        if (!response.ok) throw new Error(`Could not load ${spec.title} audio.`);
+        const blob = await response.blob();
+        if (selectionId !== selectionIdRef.current) return;
+        file = new File([blob], spec.filename, { type: 'audio/mpeg' });
+        presetFilesRef.current[preset] = file;
+      } catch (reason) {
+        if (!controller.signal.aborted && selectionId === selectionIdRef.current) {
+          setAudioError(reason instanceof Error ? reason.message : 'Could not load test track.');
+        }
+        return;
+      } finally {
+        if (selectionId === selectionIdRef.current) setLoadingTrack(false);
       }
-      return;
     }
 
-    setAudioName('Smells Like Teen Spirit');
-    setAudioArtist('NIRVANA');
-    if (coverUrlRef.current.startsWith('blob:')) URL.revokeObjectURL(coverUrlRef.current);
-    coverUrlRef.current = '/assets/nirvana-cover.jpg';
-    setCoverUrl('/assets/nirvana-cover.jpg');
-    setCoverName('Nirvana Nevermind cover art');
-    setLoadingTrack(true);
+    const track = audioTrackRef.current;
+    if (!track || selectionId !== selectionIdRef.current) return;
+    audioFileRef.current = file;
+    track.load(file);
+    if (!(await analyzeSelectedAudio(file)) || selectionId !== selectionIdRef.current) return;
+    if (!autoPlay) return;
     try {
-      const response = await fetch('/assets/nirvana-teen-spirit.mp3', { signal: controller.signal });
-      if (!response.ok) throw new Error('Could not load Smells Like Teen Spirit audio.');
-      const blob = await response.blob();
-      if (selectionId !== selectionIdRef.current) return;
-      const file = new File([blob], 'nirvana-teen-spirit.mp3', { type: 'audio/mpeg' });
-      const track = audioTrackRef.current;
-      if (!track) return;
-      audioFileRef.current = file;
-      track.load(file);
-      setLoadingTrack(false);
-      if (!(await analyzeSelectedAudio(file)) || selectionId !== selectionIdRef.current) return;
-      try {
-        await track.play();
-        if (selectionId === selectionIdRef.current) {
-          setAudioPlaying(true);
-          setHasStarted(true);
-        }
-      } catch {
-        // Autoplay policy may wait for explicit PLAY click; track is analyzed and ready.
+      await track.play();
+      if (selectionId === selectionIdRef.current) {
+        setAudioPlaying(true);
+        setHasStarted(true);
       }
-    } catch (reason) {
-      if (!controller.signal.aborted && selectionId === selectionIdRef.current) {
-        setAudioError(reason instanceof Error ? reason.message : 'Could not load test track.');
-      }
-    } finally {
-      if (selectionId === selectionIdRef.current) setLoadingTrack(false);
+    } catch {
+      // Autoplay policy may wait for explicit PLAY click; track is analyzed and ready.
     }
   };
 
@@ -526,7 +573,7 @@ export default function App() {
       </header>
       <section className="stage" aria-label="Track artwork">
         <div className="track-meta">
-          <p className="track-kicker">{audioName ? 'NOW PLAYING' : 'CANVAS'}</p>
+          <p className="track-kicker">NOW PLAYING</p>
           <h1>{audioName ?? 'The Adults Are Talking'}</h1>
           <p className="track-artist">{audioArtist}</p>
           <div className="track-actions">
