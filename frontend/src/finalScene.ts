@@ -222,15 +222,15 @@ const skeletonGlsl = /* glsl */ `
     return clamp(uv + vec2(wx, wy) * (0.065 * warpAmount), 0.0, 1.0);
   }
 
-  // Smooth contour distance field: < 0.80 inside, >= 0.80 outside (allows tight per-pixel AA & curved 3D edge bevel).
+  // Smooth contour distance field: < 0.80 inside, >= 0.80 outside (restrained organic shape when inflated).
   float evalBodyContourDist(vec2 uv, float inflation) {
     float easeI = inflation * inflation * (3.0 - 2.0 * inflation);
     vec2 p = uv * 2.0 - 1.0;
     float plateDist = length(p);
 
-    float waist = 1.0 + 0.22 * sin(p.y * 2.6 + 0.55) - 0.14 * p.y;
-    vec2 q = vec2(p.x / waist + 0.09 * sin(p.y * 1.9 - 0.4), p.y * 0.92 - 0.06 * p.x);
-    float edgeWarp = (fbm(uv * 2.9 + vec2(1.7, -0.9)) - 0.5) * 0.24;
+    float waist = 1.0 + 0.12 * sin(p.y * 2.6 + 0.55) - 0.08 * p.y;
+    vec2 q = vec2(p.x / waist + 0.05 * sin(p.y * 1.9 - 0.4), p.y * 0.96 - 0.035 * p.x);
+    float edgeWarp = (fbm(uv * 2.9 + vec2(1.7, -0.9)) - 0.5) * 0.12;
     float creatureDist = length(q) + edgeWarp;
     return mix(plateDist, creatureDist, easeI);
   }
@@ -295,17 +295,17 @@ const bodyPosGlsl = /* glsl */ `
     float waveA = sin(ang * 2.0 + timeVal * 0.44) * cos(ang * 3.0 - timeVal * 0.31);
     float waveB = sin(ang * 5.0 - timeVal * 0.37 + 1.4) * 0.45;
     float rimTaper = smoothstep(0.20, 0.86, r) * mask * easeI;
-    // Step 2: Morph and bass mass are multiplied by I so a flat plate does not churn.
-    float radialMorph = 1.0 + rimTaper * (waveA * 0.052 + waveB * 0.022 + bassMass * 0.032 + clamp(tex.r, -1.0, 1.0) * 0.022);
+    // Step 2: Morph and bass mass are multiplied by I; restrained max expansion keeps shape cohesive.
+    float radialMorph = 1.0 + rimTaper * (waveA * 0.026 + waveB * 0.011 + bassMass * 0.018 + clamp(tex.r, -1.0, 1.0) * 0.012);
 
-    float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * 0.62;
-    float drapeFold = sin(p.x * 2.4 - p.y * 1.8 + 0.6) * 0.24 * mask * easeI;
-    float creaseIndent = (1.0 - smoothstep(0.0, 0.065, abs(field))) * 0.085 * mask;
+    float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * 0.54;
+    float drapeFold = sin(p.x * 2.4 - p.y * 1.8 + 0.6) * 0.13 * mask * easeI;
+    float creaseIndent = (1.0 - smoothstep(0.0, 0.065, abs(field))) * 0.075 * mask;
 
-    float x = ((p.x * 1.48 + sin(p.y * 2.2 + drapeFold * 1.8) * 0.16 * mask * easeI) * radialMorph) * mix(1.0, breathScale, easeI);
-    float y = ((p.y * 1.58 + cos(p.x * 2.0 - drapeFold * 1.5) * 0.12 * mask * easeI) * radialMorph + 0.06 * easeI) * mix(1.0, breathScale, easeI);
+    float x = ((p.x * 1.48 + sin(p.y * 2.2 + drapeFold * 1.8) * 0.07 * mask * easeI) * radialMorph) * mix(1.0, breathScale, easeI);
+    float y = ((p.y * 1.54 + cos(p.x * 2.0 - drapeFold * 1.5) * 0.05 * mask * easeI) * radialMorph + 0.03 * easeI) * mix(1.0, breathScale, easeI);
     // Step 2: Squash geometry cleanly along view axis (z_scale = lerp(squashMin, 1.0, easeInOut(I))).
-    float z = (dome + drapeFold + field * swellStrength * 0.72 - creaseIndent) * zScale * mix(1.0, breathScale, easeI);
+    float z = (dome + drapeFold + field * swellStrength * 0.65 - creaseIndent) * zScale * mix(1.0, breathScale, easeI);
     return vec3(x, y, z);
   }
 `;
@@ -949,21 +949,21 @@ export class FinalArtwork {
         let lo = 0, hi = Math.min(1 / Math.max(Math.abs(cx), 0.001), 1 / Math.max(Math.abs(cy), 0.001));
         for (let j = 0; j < 12; j += 1) {
           const r = (lo + hi) * 0.5, x = cx * r, y = cy * r;
-          const waist = 1 + 0.22 * Math.sin(y * 2.6 + 0.55) - 0.14 * y;
-          const dCrest = Math.hypot(x / waist + 0.09 * Math.sin(y * 1.9 - 0.4), y * 0.92 - 0.06 * x);
+          const waist = 1 + 0.12 * Math.sin(y * 2.6 + 0.55) - 0.08 * y;
+          const dCrest = Math.hypot(x / waist + 0.05 * Math.sin(y * 1.9 - 0.4), y * 0.96 - 0.035 * x);
           const d = r * (1 - easeI) + dCrest * easeI;
           if (d < 0.83) lo = r; else hi = r;
         }
         const r = (lo + hi) * 0.5, x = cx * r, y = cy * r;
         const mask = 1 - smoothstepJS(0.66, 0.88, 0.83);
-        const drape = Math.sin(x * 2.4 - y * 1.8 + 0.6) * 0.24 * mask * easeI;
+        const drape = Math.sin(x * 2.4 - y * 1.8 + 0.6) * 0.13 * mask * easeI;
         const waveA = Math.sin(angle * 2 + this.elapsed * 0.44) * Math.cos(angle * 3 - this.elapsed * 0.31);
         const waveB = Math.sin(angle * 5 - this.elapsed * 0.37 + 1.4) * 0.45;
-        const morph = 1 + smoothstepJS(0.20, 0.86, r) * mask * easeI * (waveA * 0.052 + waveB * 0.022 + this.bassMass * 0.032);
+        const morph = 1 + smoothstepJS(0.20, 0.86, r) * mask * easeI * (waveA * 0.026 + waveB * 0.011 + this.bassMass * 0.018);
         this.hoverPoint.set(
-          (x * 1.48 + Math.sin(y * 2.2 + drape * 1.8) * 0.16 * mask * easeI) * morph * breath,
-          ((y * 1.58 + Math.cos(x * 2 - drape * 1.5) * 0.12 * mask * easeI) * morph + 0.06 * easeI) * breath,
-          (Math.cos(Math.min(r * 1.12, Math.PI * 0.5)) * 0.62 + drape) * zScale * breath,
+          (x * 1.48 + Math.sin(y * 2.2 + drape * 1.8) * 0.07 * mask * easeI) * morph * breath,
+          ((y * 1.54 + Math.cos(x * 2 - drape * 1.5) * 0.05 * mask * easeI) * morph + 0.03 * easeI) * breath,
+          (Math.cos(Math.min(r * 1.12, Math.PI * 0.5)) * 0.54 + drape) * zScale * breath,
         ).project(this.camera);
         this.hoverOutline[i].set((this.hoverPoint.x + 1) * 0.5 * w, (this.hoverPoint.y + 1) * 0.5 * h);
       }
@@ -1524,7 +1524,7 @@ export class FinalArtwork {
     const omegaBreath = 11.0;
     const breathAcc = -omegaBreath * omegaBreath * (this.breathScalePos - this.breathTarget) - 2 * omegaBreath * this.breathScaleVel;
     this.breathScaleVel += breathAcc * dt;
-    this.breathScalePos = clamp(this.breathScalePos + this.breathScaleVel * dt, 0.96, 1.045);
+    this.breathScalePos = clamp(this.breathScalePos + this.breathScaleVel * dt, 0.975, 1.028);
 
     // 6. Low-end mass & brightness.
     const targetBass = playing && features ? clamp(features.bass * Math.min(1.3, influence)) : 0.14;
@@ -1627,11 +1627,11 @@ export class FinalArtwork {
     gu.uBrightness.value = this.brightness;
     gu.uEnergy.value = this.energy;
 
-    // Step 2: Top-down perpendicular plate view at I=0, smoothly tilting into 3/4 view as I rises.
+    // Step 2: Top-down perpendicular plate view at I=0, gently tilting into 3/4 view as I rises with restrained expansion.
     const tiltGain = easeI * this.tunables.cameraTiltRange;
-    const orbitAngle = Math.sin(this.elapsed * 0.16) * 0.22 * tiltGain;
-    const camY = -0.10 + (-0.24 + Math.cos(this.elapsed * 0.12) * 0.14) * tiltGain;
-    const camDist = 5.2 - 0.20 * easeI - this.energy * 0.22 * easeI;
+    const orbitAngle = Math.sin(this.elapsed * 0.16) * 0.18 * tiltGain;
+    const camY = -0.10 + (-0.20 + Math.cos(this.elapsed * 0.12) * 0.10) * tiltGain;
+    const camDist = 5.20 - 0.07 * easeI - this.energy * 0.06 * easeI;
     this.camera.position.set(Math.sin(orbitAngle) * camDist, camY, Math.cos(orbitAngle) * camDist);
     this.camera.lookAt(0, -0.10, 0);
     this.updateLensHover(dt);
