@@ -9,9 +9,11 @@ import { sectionAt, signatureFromAnalysis, type SongSignature } from './songSign
 
 type AudioSource = { sample: () => AudioFeatures; readonly isPlaying?: boolean };
 
-const MESH_SEGMENTS = 160;
-const GRAIN_COUNT = 10000;
-const MAX_PIXEL_RATIO = 1.5;
+const MESH_SEGMENTS = 128;
+const BAKE_RES = 512;
+const GRAIN_GRID_RES = 64;
+const GRAIN_COUNT = 6000;
+const MAX_PIXEL_RATIO = 1.25;
 const LENS_RADIUS = 0.19;
 const clamp = (v: number, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
 
@@ -55,7 +57,7 @@ const backdropFragment = /* glsl */ `
   }
 `;
 
-/** Shared Chladni 12-mode skeleton & asymmetric 3D sculptural body math. */
+/** Shared Chladni 12-mode skeleton & surface noise math. */
 const skeletonGlsl = /* glsl */ `
   float hash(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -104,14 +106,12 @@ const skeletonGlsl = /* glsl */ `
   }
 
   vec2 warpSkeletonUv(vec2 uv, float flowT) {
-    // Low-frequency ~6.5% domain warp so the skeleton is organic, never a science grid.
     float wx = fbm(uv * 2.5 + vec2(flowT * 0.22, -flowT * 0.16)) - 0.5;
     float wy = fbm(uv * 2.5 + vec2(-flowT * 0.17 + 5.3, flowT * 0.20 + 2.1)) - 0.5;
     return clamp(uv + vec2(wx, wy) * 0.065, 0.0, 1.0);
   }
 
   float evalBodyMask(vec2 uv) {
-    // Asymmetric, sculpted organic silhouette (shouldered & waisted, NOT a circular disc).
     vec2 p = uv * 2.0 - 1.0;
     float waist = 1.0 + 0.22 * sin(p.y * 2.6 + 0.55) - 0.14 * p.y;
     vec2 q = vec2(p.x / waist + 0.09 * sin(p.y * 1.9 - 0.4), p.y * 0.92 - 0.06 * p.x);
@@ -119,14 +119,43 @@ const skeletonGlsl = /* glsl */ `
     float d = length(q) + edgeWarp;
     return 1.0 - smoothstep(0.66, 0.88, d);
   }
+`;
 
-  vec3 evalBodyPos(vec2 uv, float amps[12], float breathScale, float swellStrength, float flowT) {
+/** 512x512 single-pass Chladni bake pass: R=warpedField, G=gradX, B=gradY, A=bodyMask */
+const bakeVertex = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const bakeFragment = /* glsl */ `
+  uniform float uAmps[12];
+  uniform float uFlowTime;
+  varying vec2 vUv;
+
+  ${skeletonGlsl}
+
+  void main() {
+    vec2 warpedUv = warpSkeletonUv(vUv, uFlowTime);
+    float fieldRaw = evalChladniSum(warpedUv, uAmps);
+    float eps = 0.004;
+    float fx = evalChladniSum(warpedUv + vec2(eps, 0.0), uAmps) - evalChladniSum(warpedUv - vec2(eps, 0.0), uAmps);
+    float fy = evalChladniSum(warpedUv + vec2(0.0, eps), uAmps) - evalChladniSum(warpedUv - vec2(0.0, eps), uAmps);
+    vec2 grad = vec2(fx, fy) / (2.0 * eps);
+    float mask = evalBodyMask(vUv);
+    gl_FragColor = vec4(fieldRaw, grad.x, grad.y, mask);
+  }
+`;
+
+const bodyPosGlsl = /* glsl */ `
+  vec3 evalBodyPosFromTex(vec2 uv, sampler2D fieldTex, float breathScale, float swellStrength) {
     vec2 p = uv * 2.0 - 1.0;
-    float mask = evalBodyMask(uv);
-    vec2 warped = warpSkeletonUv(uv, flowT);
-    float field = evalChladniSum(warped, amps) * mask;
+    vec4 tex = texture2D(fieldTex, uv);
+    float mask = tex.a;
+    float field = tex.r * mask;
 
-    // Monument-like 3D sculptural mass: folded oblique lobes + volumetric depth curl.
     float r = length(p);
     float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * 0.62;
     float drapeFold = sin(p.x * 2.4 - p.y * 1.8 + 0.6) * 0.24 * mask;
@@ -140,26 +169,25 @@ const skeletonGlsl = /* glsl */ `
 `;
 
 const bodyVertex = /* glsl */ `
-  uniform float uAmps[12];
+  uniform sampler2D uFieldTex;
   uniform float uBreathScale;
   uniform float uSwellStrength;
-  uniform float uFlowTime;
 
   varying vec2 vUv;
   varying vec3 vNormal;
   varying vec3 vWorldPos;
   varying float vBodyMask;
 
-  ${skeletonGlsl}
+  ${bodyPosGlsl}
 
   void main() {
     vUv = uv;
-    vBodyMask = evalBodyMask(uv);
+    vBodyMask = texture2D(uFieldTex, uv).a;
 
-    vec3 pos = evalBodyPos(uv, uAmps, uBreathScale, uSwellStrength, uFlowTime);
+    vec3 pos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength);
     float eps = 0.014;
-    vec3 px = evalBodyPos(uv + vec2(eps, 0.0), uAmps, uBreathScale, uSwellStrength, uFlowTime);
-    vec3 py = evalBodyPos(uv + vec2(0.0, eps), uAmps, uBreathScale, uSwellStrength, uFlowTime);
+    vec3 px = evalBodyPosFromTex(uv + vec2(eps, 0.0), uFieldTex, uBreathScale, uSwellStrength);
+    vec3 py = evalBodyPosFromTex(uv + vec2(0.0, eps), uFieldTex, uBreathScale, uSwellStrength);
     vNormal = normalize(cross(px - pos, py - pos));
     if (vNormal.z < 0.0) vNormal = -vNormal;
 
@@ -169,6 +197,7 @@ const bodyVertex = /* glsl */ `
 `;
 
 const bodyFragment = /* glsl */ `
+  uniform sampler2D uFieldTex;
   uniform float uAmps[12];
   uniform vec3 uPrevPalette[5]; // [0]=darkBase, [1]=primary, [2]=secondary, [3]=light, [4]=accent
   uniform vec3 uNextPalette[5];
@@ -196,15 +225,12 @@ const bodyFragment = /* glsl */ `
 
   // Crisp Flow-Study ink color using tight 4+1 palette with zero muddy airbrushing.
   vec3 evalCrispInk(vec3 pal[5], vec2 inkUv, float field, vec2 gradDir, float flowT) {
-    // Advect ink swirls smoothly along the ridges (-grad) & tangent direction.
     vec2 ridgeFlow = inkUv - gradDir * (field * 0.11) + vec2(-gradDir.y, gradDir.x) * (flowT * 0.09);
     float m1 = fbm(ridgeFlow * 3.4 + vec2(flowT * 0.14, -flowT * 0.10));
     float m2 = fbm(ridgeFlow * 6.8 - vec2(m1 * 1.15) + vec2(-flowT * 0.12, flowT * 0.15));
 
-    // Dark obsidian/charcoal baseline (restrained, expensive look).
     vec3 col = pal[0];
 
-    // Hard-edged ink strata (narrow smoothstep band) pooling in antinode swells.
     float swell = smoothstep(0.14, 0.30, abs(field));
     float band1 = smoothstep(0.46, 0.50, m1 * 0.65 + swell * 0.35);
     col = mix(col, pal[1], band1 * 0.92);
@@ -212,11 +238,9 @@ const bodyFragment = /* glsl */ `
     float band2 = smoothstep(0.56, 0.60, m2 * 0.72 + swell * 0.28);
     col = mix(col, pal[2], band2 * 0.92);
 
-    // Sculpted highlight ink catch along high crests.
     float bandLight = smoothstep(0.70, 0.74, m1 * 0.5 + swell * 0.52);
     col = mix(col, pal[3], bandLight * 0.72);
 
-    // Crisp single accent ribbon tucked along select ridge borders.
     float accentSeam = smoothstep(0.64, 0.67, m2) * (1.0 - smoothstep(0.72, 0.75, m2)) * swell;
     col = mix(col, pal[4], accentSeam * 0.95);
 
@@ -230,35 +254,27 @@ const bodyFragment = /* glsl */ `
 
     if (vBodyMask < 0.03 && inLens < 0.02) discard;
 
-    // Evaluate Chladni field & smooth analytical gradient directly per-pixel to eliminate triangle/dFdx sawtooth aliasing.
-    vec2 warpedUv = warpSkeletonUv(vUv, uFlowTime);
-    float fieldRaw = evalChladniSum(warpedUv, uAmps);
-    float eps = 0.004;
-    float fx = evalChladniSum(warpedUv + vec2(eps, 0.0), uAmps) - evalChladniSum(warpedUv - vec2(eps, 0.0), uAmps);
-    float fy = evalChladniSum(warpedUv + vec2(0.0, eps), uAmps) - evalChladniSum(warpedUv - vec2(0.0, eps), uAmps);
-    vec2 fieldGrad = vec2(fx, fy) / (2.0 * eps);
+    // Sample pre-baked 512x512 Chladni field & gradient texture (1 lookup instead of 60 eigenmode calls).
+    vec4 baked = texture2D(uFieldTex, vUv);
+    float fieldRaw = baked.r;
+    vec2 fieldGrad = baked.gb;
     float gradMag = length(fieldGrad);
     vec2 gradDir = gradMag > 0.001 ? fieldGrad / gradMag : vec2(0.0, 1.0);
 
-    // Euclidean signed distance to nodal lines (smooth, uniform width, zero sawtooth!).
     float field = fieldRaw * vBodyMask;
     float sd = abs(fieldRaw) / max(gradMag, 0.22);
 
-    // Smoothly sharpened crease normal along nodal lines (no 2x2 block dFdx).
     float crease = 1.0 - smoothstep(0.0, 0.032, sd);
     vec3 N = normalize(vNormal + vec3(gradDir * (fieldRaw >= 0.0 ? 1.0 : -1.0), 0.0) * crease * 0.42);
     vec3 V = normalize(cameraPosition - vWorldPos);
 
-    // Gallery chiaroscuro lighting: key light + grazing Fresnel rim light.
     vec3 keyLight = normalize(vec3(0.54, 0.68, 0.82));
     float diff = clamp(dot(N, keyLight), 0.0, 1.0);
     float fresnel = pow(max(0.0001, 1.0 - abs(dot(N, V))), 2.6);
 
-    // Crisp Flow-Study ink on previous & next palettes.
     vec3 prevSkin = evalCrispInk(uPrevPalette, vUv, field, gradDir, uFlowTime);
     vec3 nextSkin = evalCrispInk(uNextPalette, vUv, field, gradDir, uFlowTime);
 
-    // Section transition: new palette bleeds outward from the nodal lines (sd = 0), never passing through grey!
     float waveFront = uTransitionProgress * 0.62;
     float frontJitter = (fbm(vUv * 4.5) - 0.5) * 0.045;
     float transitionMask = uTransitionProgress >= 0.999
@@ -266,10 +282,8 @@ const bodyFragment = /* glsl */ `
       : (uTransitionProgress <= 0.001 ? 0.0 : (1.0 - smoothstep(waveFront - 0.015, waveFront + 0.012, sd + frontJitter)));
     vec3 skin = mix(prevSkin, nextSkin, transitionMask);
 
-    // Deepen nodal crease shadow slightly so folds feel physical.
     skin *= (1.0 - crease * 0.42);
 
-    // Rationed lines: low-frequency regional mask shows ~30% of line length and leaves smooth zones intact.
     float regionMask = smoothstep(0.53, 0.68, fbm(vUv * 1.85 + vec2(uTime * 0.03, -uTime * 0.025)));
     float lineWidth = mix(0.0032, 0.0135, clamp(uEnergy, 0.0, 1.0));
     float fw = max(fwidth(sd), 0.0012);
@@ -277,41 +291,43 @@ const bodyFragment = /* glsl */ `
     vec3 lineCol = mix(uNextPalette[0] * 0.5, uNextPalette[3], 0.35 + 0.45 * uBrightness);
     skin = mix(skin, lineCol, line * (0.45 + 0.50 * uEnergy));
 
-    // Brightness controls surface sharpness & subtle mineral tooth.
     float tooth = noise(vUv * (220.0 + uBrightness * 260.0));
     float sharpSpec = pow(max(0.0001, diff), 3.0 + uBrightness * 14.0);
     skin *= (0.22 + 0.86 * pow(max(0.0001, diff), 1.25)) * (0.93 + (tooth - 0.5) * (0.09 + 0.20 * uBrightness));
     skin += uNextPalette[3] * sharpSpec * (0.06 + 0.16 * uBrightness);
 
-    // Crisp sculptural Fresnel rim light separating the dark body from the black void.
     vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.45);
     skin += rimTint * fresnel * (0.28 + 0.25 * uEnergy);
 
-    // Rationed Optics thin-film iridescence: ONLY on onsets & bright hits, strictly along high-curvature ridges.
     float ridgeCatch = clamp(crease * 0.85 + line * 0.9, 0.0, 1.0) * (0.35 + 0.65 * fresnel);
     vec3 oilGlint = thinFilmSpectrum(fresnel * 1.7 + sd * 3.5 + uBrightness * 0.4);
     skin += oilGlint * uIridescence * ridgeCatch;
 
-    // Reveal Lens: clean, unwarped, un-masked mathematical Chladni skeleton blueprint inside cursor circle.
-    float unwarpedField = evalChladniSum(vUv, uAmps);
-    float ufx = evalChladniSum(vUv + vec2(eps, 0.0), uAmps) - evalChladniSum(vUv - vec2(eps, 0.0), uAmps);
-    float ufy = evalChladniSum(vUv + vec2(0.0, eps), uAmps) - evalChladniSum(vUv - vec2(0.0, eps), uAmps);
-    float unwarpedSd = abs(unwarpedField) / max(length(vec2(ufx, ufy) / (2.0 * eps)), 0.22);
+    vec3 finalCol = skin;
 
-    vec3 lensCol = vec3(0.032, 0.038, 0.048);
-    float gridX = abs(fract(vUv.x * 10.0) - 0.5);
-    float gridY = abs(fract(vUv.y * 10.0) - 0.5);
-    float gridLine = 1.0 - smoothstep(0.0, 0.032, min(gridX, gridY));
-    lensCol += vec3(0.08, 0.13, 0.16) * gridLine;
+    // Reveal Lens math runs ONLY on pixels inside the active cursor circle.
+    if (inLens > 0.01) {
+      float eps = 0.004;
+      float unwarpedField = evalChladniSum(vUv, uAmps);
+      float ufx = evalChladniSum(vUv + vec2(eps, 0.0), uAmps) - evalChladniSum(vUv - vec2(eps, 0.0), uAmps);
+      float ufy = evalChladniSum(vUv + vec2(0.0, eps), uAmps) - evalChladniSum(vUv - vec2(0.0, eps), uAmps);
+      float unwarpedSd = abs(unwarpedField) / max(length(vec2(ufx, ufy) / (2.0 * eps)), 0.22);
 
-    float lfw = max(fwidth(unwarpedSd), 0.0014);
-    float cleanNodal = 1.0 - smoothstep(0.0045, 0.0045 + lfw * 1.5, unwarpedSd);
-    float cleanHarmonic = 1.0 - smoothstep(0.0025, 0.0025 + lfw * 1.2, abs(abs(unwarpedField) - 0.30) * 0.35);
-    lensCol = mix(lensCol, uNextPalette[1] * 0.75 + 0.22, cleanHarmonic * 0.32);
-    lensCol = mix(lensCol, vec3(0.95, 0.93, 0.88), cleanNodal * 0.96);
+      vec3 lensCol = vec3(0.032, 0.038, 0.048);
+      float gridX = abs(fract(vUv.x * 10.0) - 0.5);
+      float gridY = abs(fract(vUv.y * 10.0) - 0.5);
+      float gridLine = 1.0 - smoothstep(0.0, 0.032, min(gridX, gridY));
+      lensCol += vec3(0.08, 0.13, 0.16) * gridLine;
+
+      float lfw = max(fwidth(unwarpedSd), 0.0014);
+      float cleanNodal = 1.0 - smoothstep(0.0045, 0.0045 + lfw * 1.5, unwarpedSd);
+      float cleanHarmonic = 1.0 - smoothstep(0.0025, 0.0025 + lfw * 1.2, abs(abs(unwarpedField) - 0.30) * 0.35);
+      lensCol = mix(lensCol, uNextPalette[1] * 0.75 + 0.22, cleanHarmonic * 0.32);
+      lensCol = mix(lensCol, vec3(0.95, 0.93, 0.88), cleanNodal * 0.96);
+      finalCol = mix(skin, lensCol, inLens);
+    }
 
     float bezel = 1.0 - smoothstep(0.0, 0.0045, abs(lensDist - ${(LENS_RADIUS - 0.002).toFixed(4)}));
-    vec3 finalCol = mix(skin, lensCol, inLens);
     finalCol = mix(finalCol, vec3(0.94, 0.92, 0.86), bezel * uLensActive * 0.92);
 
     float alpha = max(vBodyMask, inLens * 0.96);
@@ -322,10 +338,9 @@ const bodyFragment = /* glsl */ `
 `;
 
 const grainVertex = /* glsl */ `
-  uniform float uAmps[12];
+  uniform sampler2D uFieldTex;
   uniform float uBreathScale;
   uniform float uSwellStrength;
-  uniform float uFlowTime;
   uniform float uPixels;
   uniform float uBrightness;
   uniform float uEnergy;
@@ -337,25 +352,25 @@ const grainVertex = /* glsl */ `
   varying float vPigment;
   varying float vSeed;
 
-  ${skeletonGlsl}
+  ${bodyPosGlsl}
 
   void main() {
     vec2 uv = position.xy;
-    float mask = evalBodyMask(uv);
-    vec2 warped = warpSkeletonUv(uv, uFlowTime);
-    float field = evalChladniSum(warped, uAmps) * mask;
+    vec4 tex = texture2D(uFieldTex, uv);
+    float mask = tex.a;
+    float field = tex.r * mask;
 
-    vec3 bodyPos = evalBodyPos(uv, uAmps, uBreathScale, uSwellStrength, uFlowTime);
+    vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength);
     bodyPos.z += 0.015;
 
     vec4 mvPos = modelViewMatrix * vec4(bodyPos, 1.0);
     float nearNode = 1.0 - smoothstep(0.02, 0.36, abs(field));
-    vAlpha = mask * clamp((0.24 + 0.56 * nearNode + 0.22 * uEnergy) * (0.50 + 0.50 * uBrightness), 0.12, 0.88);
+    vAlpha = mask * clamp((0.26 + 0.58 * nearNode + 0.22 * uEnergy) * (0.52 + 0.48 * uBrightness), 0.14, 0.92);
     vPigment = aPigment;
     vSeed = aSeed.x;
 
     gl_Position = projectionMatrix * mvPos;
-    gl_PointSize = clamp((0.95 + aSeed.z * 1.35) * (uPixels / 840.0) * (3.8 / max(1.5, -mvPos.z)), 0.85, 3.1);
+    gl_PointSize = clamp((1.0 + aSeed.z * 1.4) * (uPixels / 820.0) * (3.8 / max(1.5, -mvPos.z)), 0.9, 3.2);
   }
 `;
 
@@ -399,13 +414,19 @@ function makePaletteSlots(palette: MaterialPalette, rotation = 0): THREE.Color[]
 /**
  * Mode: FINAL — One Fused Living Organism.
  * Monument sculptural 3D body & breathing spring + 12-note Chladni skeleton
- * (30% rationed lines, migrating sand, outward section ink bleed, per-pixel SDF anti-aliasing,
- * and cursor Reveal Lens) + crisp Flow Study ink + rationed 300ms onset iridescence.
+ * (baked 512x512 field texture, 128x128 mesh, DPR <= 1.25, fast grain grid, FPS readout,
+ *  and cursor Reveal Lens) + crisp Flow Study ink + rationed 300ms onset iridescence.
  */
 export class FinalArtwork {
-  readonly renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
+  private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(42, 1, 0.1, 30);
+
+  private bakeTarget: THREE.WebGLRenderTarget;
+  private bakeScene = new THREE.Scene();
+  private bakeCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private bakeGeometry = new THREE.PlaneGeometry(2, 2);
+  private bakeMaterial: THREE.ShaderMaterial;
 
   private backdropGeometry = new THREE.PlaneGeometry(2, 2);
   private backdropMaterial: THREE.ShaderMaterial;
@@ -417,6 +438,8 @@ export class FinalArtwork {
   private grainUv = new Float32Array(GRAIN_COUNT * 3);
   private grainVel = new Float32Array(GRAIN_COUNT * 2);
   private grainSeed = new Float32Array(GRAIN_COUNT * 3);
+  private grainFieldGrid = new Float32Array(GRAIN_GRID_RES * GRAIN_GRID_RES * 3);
+  private grainGridDirty = true;
 
   private lensCanvas: HTMLCanvasElement;
   private lensCtx: CanvasRenderingContext2D;
@@ -439,7 +462,7 @@ export class FinalArtwork {
   private paused = false;
   private disposed = false;
 
-  // Critically damped spring for 2-4% downbeat body breathing scale.
+  // Motion & FPS state
   private breathScalePos = 1.0;
   private breathScaleVel = 0;
   private breathTarget = 1.0;
@@ -453,7 +476,13 @@ export class FinalArtwork {
   private lastOnset = 0;
   private onsetCooldown = 0;
   private lastDownbeat = 0;
+  private prevAmpsSnapshot = new Float32Array(12);
 
+  private fpsAccum = 0;
+  private fpsFrames = 0;
+  private displayedFps = 60;
+
+  // Reveal Lens state
   private lensPos = new THREE.Vector2(0.5, 0.5);
   private lensTarget = 0;
   private lensActive = 0;
@@ -467,17 +496,38 @@ export class FinalArtwork {
     this.prevPaletteSlots = makePaletteSlots(this.palette, 0);
     this.nextPaletteSlots = makePaletteSlots(this.palette, 0);
 
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setClearColor('#050608');
-    this.renderer.domElement.style.cssText = 'width:100%;height:100%;display:block';
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.domElement.setAttribute(
       'aria-label',
-      'Final fused artwork: living 3D sculptural organism driven by Chladni harmonic skeleton and crisp cover-art ink',
+      'Fused organism sculpture driven by chroma Chladni skeleton, cover ink marbling, and onset iridescence',
     );
+    this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;';
     host.appendChild(this.renderer.domElement);
 
-    this.camera.position.set(0, 0.2, 4.9);
-    this.camera.lookAt(0, 0, 0);
+    // 512x512 GPU field bake target (RGBA16F linear filtering on WebGL2).
+    this.bakeTarget = new THREE.WebGLRenderTarget(BAKE_RES, BAKE_RES, {
+      type: THREE.HalfFloatType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
+    this.bakeMaterial = new THREE.ShaderMaterial({
+      vertexShader: bakeVertex,
+      fragmentShader: bakeFragment,
+      uniforms: {
+        uAmps: { value: this.tracker.amps },
+        uFlowTime: { value: 0 },
+      },
+      depthTest: false,
+      depthWrite: false,
+    });
+    const bakeQuad = new THREE.Mesh(this.bakeGeometry, this.bakeMaterial);
+    bakeQuad.frustumCulled = false;
+    this.bakeScene.add(bakeQuad);
 
     this.backdropMaterial = new THREE.ShaderMaterial({
       vertexShader: backdropVertex,
@@ -498,6 +548,7 @@ export class FinalArtwork {
       vertexShader: bodyVertex,
       fragmentShader: bodyFragment,
       uniforms: {
+        uFieldTex: { value: this.bakeTarget.texture },
         uAmps: { value: this.tracker.amps },
         uBreathScale: { value: 1.0 },
         uSwellStrength: { value: 0.24 },
@@ -547,10 +598,9 @@ export class FinalArtwork {
       vertexShader: grainVertex,
       fragmentShader: grainFragment,
       uniforms: {
-        uAmps: { value: this.tracker.amps },
+        uFieldTex: { value: this.bakeTarget.texture },
         uBreathScale: { value: 1.0 },
         uSwellStrength: { value: 0.24 },
-        uFlowTime: { value: 0 },
         uPixels: { value: 760 },
         uBrightness: { value: 0.25 },
         uEnergy: { value: 0 },
@@ -588,7 +638,7 @@ export class FinalArtwork {
 
   private onPointerMove = (e: PointerEvent) => {
     const r = this.renderer.domElement.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return;
+    if (!r.width || !r.height) return;
     this.lensPos.set(
       clamp((e.clientX - r.left) / r.width),
       clamp(1 - (e.clientY - r.top) / r.height),
@@ -606,10 +656,10 @@ export class FinalArtwork {
 
   setAnalysis(analysis: AudioAnalysis | null) {
     this.signature = signatureFromAnalysis(analysis);
-    this.tracker.reset();
     this.lastSectionStart = -1;
     this.paletteRotation = 0;
     this.transitionProgress = 1;
+    this.grainGridDirty = true;
     const resetSlots = makePaletteSlots(this.palette, 0);
     for (let i = 0; i < 5; i += 1) {
       this.prevPaletteSlots[i].copy(resetSlots[i]);
@@ -638,13 +688,51 @@ export class FinalArtwork {
     const pixelDim = this.renderer.domElement.width;
     this.bodyMaterial.uniforms.uResolution.value = pixelDim;
     this.grainMaterial.uniforms.uPixels.value = pixelDim;
+
+    this.bakeField();
     this.renderer.render(this.scene, this.camera);
   };
 
-  private stepGrains(dt: number) {
+  private bakeField() {
+    this.bakeMaterial.uniforms.uFlowTime.value = this.flowTime;
+    const prevTarget = this.renderer.getRenderTarget();
+    this.renderer.setRenderTarget(this.bakeTarget);
+    this.renderer.render(this.bakeScene, this.bakeCamera);
+    this.renderer.setRenderTarget(prevTarget);
+  }
+
+  private rebuildGrainGridIfNeeded() {
     const amps = this.tracker.amps;
+    let delta = 0;
+    for (let i = 0; i < 12; i += 1) {
+      delta += Math.abs(amps[i] - this.prevAmpsSnapshot[i]);
+    }
+    if (!this.grainGridDirty && delta < 0.008) return;
+    this.grainGridDirty = false;
+    this.prevAmpsSnapshot.set(amps);
+
+    const N = GRAIN_GRID_RES;
+    const inv = 1 / (N - 1);
+    for (let y = 0; y < N; y += 1) {
+      const v = y * inv;
+      for (let x = 0; x < N; x += 1) {
+        const u = x * inv;
+        const idx = (y * N + x) * 3;
+        this.grainFieldGrid[idx] = evaluateChladniField(amps, u, v);
+        const [gx, gy] = evaluateChladniGradient(amps, u, v);
+        this.grainFieldGrid[idx + 1] = gx;
+        this.grainFieldGrid[idx + 2] = gy;
+      }
+    }
+  }
+
+  private stepGrains(dt: number) {
+    this.rebuildGrainGridIfNeeded();
     const damping = Math.exp(-dt * (3.2 + (1 - this.energy) * 1.6));
     const attract = 0.044 * (0.65 + 0.55 * this.energy);
+    const N = GRAIN_GRID_RES;
+    const maxIdx = N - 1;
+    const grid = this.grainFieldGrid;
 
     for (let i = 0; i < GRAIN_COUNT; i += 1) {
       const o3 = i * 3;
@@ -652,8 +740,30 @@ export class FinalArtwork {
       const u = this.grainUv[o3];
       const v = this.grainUv[o3 + 1];
 
-      const field = evaluateChladniField(amps, u, v);
-      const [gx, gy] = evaluateChladniGradient(amps, u, v);
+      // Bilinear lookup into 64x64 cached CPU Chladni grid (~30x faster than per-grain 12-mode trig).
+      const gxCoord = u * maxIdx;
+      const gyCoord = v * maxIdx;
+      const x0 = Math.min(maxIdx - 1, Math.max(0, gxCoord | 0));
+      const y0 = Math.min(maxIdx - 1, Math.max(0, gyCoord | 0));
+      const tx = gxCoord - x0;
+      const ty = gyCoord - y0;
+      const itx = 1 - tx;
+      const ity = 1 - ty;
+
+      const i00 = (y0 * N + x0) * 3;
+      const i10 = i00 + 3;
+      const i01 = i00 + N * 3;
+      const i11 = i01 + 3;
+
+      const w00 = itx * ity;
+      const w10 = tx * ity;
+      const w01 = itx * ty;
+      const w11 = tx * ty;
+
+      const field = grid[i00] * w00 + grid[i10] * w10 + grid[i01] * w01 + grid[i11] * w11;
+      const gx = grid[i00 + 1] * w00 + grid[i10 + 1] * w10 + grid[i01 + 1] * w01 + grid[i11 + 1] * w11;
+      const gy = grid[i00 + 2] * w00 + grid[i10 + 2] * w10 + grid[i01 + 2] * w01 + grid[i11 + 2] * w11;
+
       const scale = clamp(-field / (gx * gx + gy * gy + 0.05), -2.2, 2.2);
 
       const s0 = this.grainSeed[o3];
@@ -681,6 +791,16 @@ export class FinalArtwork {
     const size = Math.max(1, Math.min(this.host.clientWidth, this.host.clientHeight));
     const ctx = this.lensCtx;
     ctx.clearRect(0, 0, size, size);
+
+    // Subtle on-screen FPS readout in top-right corner of the canvas frame.
+    ctx.save();
+    ctx.fillStyle = 'rgba(245, 242, 235, 0.45)';
+    ctx.font = '500 10px "SFMono-Regular", Consolas, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${this.displayedFps} FPS`, size - 14, 14);
+    ctx.restore();
+
     if (this.lensActive < 0.02) return;
 
     const cx = this.lensPos.x * size;
@@ -735,8 +855,18 @@ export class FinalArtwork {
   private frame = (now: number) => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.frame);
-    const dt = Math.max(0, Math.min((now - (this.previousNow || now)) / 1000, 0.05));
+    const rawDt = Math.max(0, (now - (this.previousNow || now)) / 1000);
+    const dt = Math.min(rawDt, 0.05);
     this.previousNow = now;
+
+    // Update FPS estimate every ~0.4s.
+    this.fpsAccum += rawDt;
+    this.fpsFrames += 1;
+    if (this.fpsAccum >= 0.4) {
+      this.displayedFps = Math.max(1, Math.round(this.fpsFrames / this.fpsAccum));
+      this.fpsAccum = 0;
+      this.fpsFrames = 0;
+    }
 
     const features = this.audioSource?.sample();
     if (this.paused) return;
@@ -753,7 +883,6 @@ export class FinalArtwork {
     // 2. Body breathing: critically damped spring 2-4% scale impulse on downbeats + phase poise.
     if (playing && features && influence > 0.001) {
       if (features.downbeatPulse > 0.72 && this.lastDownbeat <= 0.72) {
-        // Impulse pushes spring velocity upward for a natural 2-4% chest expansion.
         this.breathScaleVel += 0.28 * Math.min(1.3, influence);
         this.grainScatter = clamp(this.grainScatter + 0.30 * Math.min(1.2, influence));
       }
@@ -823,6 +952,9 @@ export class FinalArtwork {
     this.lensActive += (this.lensTarget - this.lensActive) * (1 - Math.exp(-dt * 14));
     this.stepGrains(dt);
 
+    // Bake 512x512 Chladni height & gradient texture once per frame.
+    this.bakeField();
+
     const swellStrength = (0.20 + this.bassMass * 0.36 + this.energy * 0.24) * (0.45 + this.settings.flowStrength * 0.65);
 
     const bu = this.backdropMaterial.uniforms;
@@ -843,11 +975,9 @@ export class FinalArtwork {
     const gu = this.grainMaterial.uniforms;
     gu.uBreathScale.value = this.breathScalePos;
     gu.uSwellStrength.value = swellStrength;
-    gu.uFlowTime.value = this.flowTime;
     gu.uBrightness.value = this.brightness;
     gu.uEnergy.value = this.energy;
 
-    // Slow camera tilt / orbit around the 3D body so its sculptural volume & silhouette read clearly.
     const orbitAngle = Math.sin(this.elapsed * 0.16) * 0.24;
     const camY = 0.24 + Math.cos(this.elapsed * 0.12) * 0.18;
     const camDist = 4.9 - this.energy * 0.32;
@@ -859,12 +989,14 @@ export class FinalArtwork {
   };
 
   dispose() {
-    if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     this.observer.disconnect();
     this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove);
     this.renderer.domElement.removeEventListener('pointerleave', this.onPointerLeave);
+    this.bakeTarget.dispose();
+    this.bakeGeometry.dispose();
+    this.bakeMaterial.dispose();
     this.backdropGeometry.dispose();
     this.backdropMaterial.dispose();
     this.bodyGeometry.dispose();
