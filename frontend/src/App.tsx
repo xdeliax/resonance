@@ -17,12 +17,7 @@ import { LoomArtwork } from './loomScene';
 import { HorizonArtwork } from './horizonScene';
 import { OpticsArtwork } from './opticsScene';
 import { MonumentArtwork } from './monumentScene';
-import {
-  DEFAULT_STEP1_TUNABLES,
-  FinalArtwork,
-  VOID_OUTER_HEX,
-  type Step1Tunables,
-} from './finalScene';
+import { FinalArtwork, VOID_OUTER_HEX } from './finalScene';
 
 const TEST_PRESETS = {
   strokes: {
@@ -71,7 +66,6 @@ export default function App() {
   const [coverProfile, setCoverProfile] = useState<CoverVisualProfile | null>(null);
   const [mode, setMode] = useState<'final' | 'monument' | 'optics' | 'horizon' | 'flow04' | 'loom' | 'flow' | 'resonance' | 'physical'>('final');
   const [debugOpen, setDebugOpen] = useState(false);
-  const [step1Tunables, setStep1Tunables] = useState<Step1Tunables>({ ...DEFAULT_STEP1_TUNABLES });
   const [playbackClock, setPlaybackClock] = useState({ current: 0, duration: 0 });
   const titleRef = useRef<HTMLHeadingElement>(null);
   const [titleLayout, setTitleLayout] = useState<{ fontSize: number | null; wrap: boolean }>({ fontSize: null, wrap: false });
@@ -181,10 +175,7 @@ export default function App() {
       created.setAudioSource(audioTrackRef.current ?? undefined);
       if (created instanceof Flow04Artwork && audioElementRef.current) created.bindPlayback(audioElementRef.current, () => setAudioPlaying(false));
       created.setAnalysis(analysis);
-      if (created instanceof FinalArtwork) {
-        created.setShowFps(debugOpen);
-        created.setStep1Tunables(step1Tunables);
-      }
+      if (created instanceof FinalArtwork) created.setShowFps(debugOpen);
       if (created instanceof PhysicalPlateArtwork) created.setPlateParameters(plateParameters);
       created.setSettings(settings);
       created.setPaused(paused);
@@ -212,11 +203,6 @@ export default function App() {
     }
   }, [plateParameters]);
   useEffect(() => { artworkRef.current?.setPaused(paused); }, [paused]);
-  useEffect(() => {
-    if (artworkRef.current instanceof FinalArtwork) {
-      artworkRef.current.setStep1Tunables(step1Tunables);
-    }
-  }, [step1Tunables, mode, profileForRenderer, page]);
   useEffect(() => {
     if (artworkRef.current instanceof FinalArtwork) {
       artworkRef.current.setShowFps(debugOpen);
@@ -789,24 +775,6 @@ export default function App() {
               </label>
               <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
                 <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
-              </label>
-              <label>Morph amplitude <output>{(step1Tunables.morphAmplitude * 100).toFixed(0)}%</output>
-                <input type="range" min="0" max="0.18" step="0.01" value={step1Tunables.morphAmplitude} onChange={(event) => setStep1Tunables((t) => ({ ...t, morphAmplitude: Number(event.target.value) }))} />
-              </label>
-              <label>Morph period <output>{step1Tunables.morphPeriod.toFixed(1)}s</output>
-                <input type="range" min="4" max="8" step="0.5" value={step1Tunables.morphPeriod} onChange={(event) => setStep1Tunables((t) => ({ ...t, morphPeriod: Number(event.target.value) }))} />
-              </label>
-              <label>Mass gain <output>{step1Tunables.massGain.toFixed(2)}</output>
-                <input type="range" min="0" max="2" step="0.1" value={step1Tunables.massGain} onChange={(event) => setStep1Tunables((t) => ({ ...t, massGain: Number(event.target.value) }))} />
-              </label>
-              <label>Breath gain <output>{step1Tunables.breathGain.toFixed(2)}</output>
-                <input type="range" min="0" max="2" step="0.1" value={step1Tunables.breathGain} onChange={(event) => setStep1Tunables((t) => ({ ...t, breathGain: Number(event.target.value) }))} />
-              </label>
-              <label>Pseudopod gain <output>{step1Tunables.pseudopodGain.toFixed(2)}</output>
-                <input type="range" min="0" max="2" step="0.1" value={step1Tunables.pseudopodGain} onChange={(event) => setStep1Tunables((t) => ({ ...t, pseudopodGain: Number(event.target.value) }))} />
-              </label>
-              <label>Plate swell <output>{(step1Tunables.swellAmplitude * 100).toFixed(1)}%</output>
-                <input type="range" min="0" max="0.025" step="0.002" value={step1Tunables.swellAmplitude} onChange={(event) => setStep1Tunables((t) => ({ ...t, swellAmplitude: Number(event.target.value) }))} />
               </label>
             </div>
             <div className="canvas-mode-select">
