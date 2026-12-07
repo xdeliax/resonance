@@ -13,6 +13,8 @@ import {
 import { chooseMaterialPalette, type MaterialPalette } from './materialPalette';
 import { sectionAt, signatureFromAnalysis, type SongSignature } from './songSignature';
 
+export type FinalBackdropMode = 'void' | 'paper' | 'plate';
+
 type AudioSource = { sample: () => AudioFeatures; readonly isPlaying?: boolean };
 
 const MESH_SEGMENTS = 128;
@@ -36,6 +38,9 @@ const backdropVertex = /* glsl */ `
 `;
 
 const backdropFragment = /* glsl */ `
+  uniform sampler2D uFieldTex;
+  uniform vec3 uNextPalette[5];
+  uniform float uBackdropMode; // 0 = A: Black Void + song-tinted light, 1 = C: Warm Paper, 2 = D: Dark Metal Plate Stage
   uniform float uBreathScale;
   uniform float uEnergy;
   varying vec2 vUv;
@@ -48,19 +53,67 @@ const backdropFragment = /* glsl */ `
 
   void main() {
     vec2 p = vUv * 2.0 - 1.0;
-    // Deep black gallery void with subtle contact shadow pool underneath the floating sculpture.
-    vec3 col = vec3(0.016, 0.018, 0.022);
-    float fy = (p.y + 0.72) * 3.8;
-    float floorLift = exp(-(fy * fy)) * exp(-p.x * p.x * 1.4);
-    col += vec3(0.022, 0.025, 0.030) * floorLift * (0.65 + 0.35 * uEnergy);
-
-    // Contact shadow right beneath the body's lower edge, narrowing subtly as the body breathes upward.
     float shadowScale = 1.0 - (uBreathScale - 1.0) * 2.5;
-    vec2 sPos = vec2(p.x / (0.62 * shadowScale), (p.y + 0.76) / 0.13);
-    float contactShadow = exp(-dot(sPos, sPos) * 2.2);
-    col *= (1.0 - contactShadow * 0.75);
+    vec2 sPos = vec2(p.x / (0.62 * shadowScale), (p.y + 0.74) / 0.14);
+    float contactShadow = exp(-dot(sPos, sPos) * 2.1);
 
-    col += (hash(vUv * 860.0) - 0.5) * 0.014;
+    vec3 col = vec3(0.0);
+
+    if (uBackdropMode < 0.5) {
+      // A: True OLED near-black void with subtle song-tinted room glow radiating behind the creature.
+      col = vec3(0.002, 0.0025, 0.0035);
+      vec3 roomTint = mix(uNextPalette[1], uNextPalette[4], 0.25);
+      // Normalize roomTint luminance slightly so both dark & bright covers produce an atmospheric room wash.
+      float lum = max(0.08, dot(roomTint, vec3(0.299, 0.587, 0.114)));
+      roomTint = roomTint / lum * 0.52;
+
+      float halo = length(vec2(p.x * 0.90, (p.y - 0.02) * 0.92));
+      float glowMask = exp(-halo * halo * 2.35) * (0.14 + 0.18 * uEnergy) + exp(-halo * halo * 6.2) * 0.06;
+      col += roomTint * glowMask;
+      col *= (1.0 - contactShadow * 0.65);
+      col += (hash(vUv * 860.0) - 0.5) * 0.007;
+    } else if (uBackdropMode < 1.5) {
+      // C: Warm archival specimen paper with soft cotton grain and floating contact shadow.
+      float grain = hash(vUv * 640.0) - 0.5;
+      float vignette = smoothstep(0.35, 1.42, length(p));
+      col = mix(vec3(0.928, 0.904, 0.852), vec3(0.865, 0.836, 0.778), vignette * 0.68);
+      col += grain * 0.018;
+
+      // Ambient lift shadow beneath the organism so it hovers crisply off the specimen sheet.
+      vec2 dropPos = vec2(p.x / (0.58 * shadowScale), (p.y + 0.06) / 0.64);
+      float softShadow = exp(-dot(dropPos, dropPos) * 2.2) * 0.12;
+      col *= (1.0 - contactShadow * 0.26 - softShadow);
+    } else {
+      // D: Visible dark restrained anodized metal Chladni stage plate with etched nodal sand imprint.
+      col = vec3(0.005, 0.006, 0.008);
+      float boxDist = max(abs(p.x), abs(p.y));
+      float inStage = 1.0 - smoothstep(0.84, 0.865, boxDist);
+      float bevel = (1.0 - smoothstep(0.0, 0.009, abs(boxDist - 0.85)));
+
+      // Brushed dark graphite plate with subtle diagonal radial sheen + fine sand-line trace from live field.
+      float sheen = exp(-length(p - vec2(-0.18, 0.22)) * 1.45) * 0.036;
+      float brushed = (hash(vec2(vUv.x * 160.0, vUv.y * 920.0)) - 0.5) * 0.010;
+      vec3 plateMetal = vec3(0.030, 0.033, 0.039) + sheen + brushed;
+
+      // Map plate stage coordinates cleanly across [-0.85, 0.85] -> [0, 1] field UV.
+      vec2 stageUv = clamp((p / 1.70) + 0.5, 0.0, 1.0);
+      vec4 baked = texture2D(uFieldTex, stageUv);
+      float gradMag = max(length(baked.gb), 0.22);
+      float sd = abs(baked.r) / gradMag;
+      float stageLine = (1.0 - smoothstep(0.0022, 0.0065, sd)) * inStage;
+      vec3 sandTint = mix(vec3(0.24, 0.26, 0.29), mix(uNextPalette[1], uNextPalette[3], 0.45), 0.28);
+      plateMetal = mix(plateMetal, sandTint, stageLine * (0.24 + 0.22 * uEnergy));
+
+      // Subtle concentric engraved stage rings.
+      float ring = 1.0 - smoothstep(0.0, 0.0035, abs(length(p) - 0.72));
+      plateMetal += vec3(0.035, 0.038, 0.044) * ring;
+
+      col = mix(col, plateMetal, inStage);
+      col += vec3(0.075, 0.080, 0.090) * bevel * 0.75;
+      col *= (1.0 - contactShadow * 0.72 * inStage);
+      col += (hash(vUv * 860.0) - 0.5) * 0.008;
+    }
+
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -220,6 +273,7 @@ const bodyFragment = /* glsl */ `
   uniform float uLoudnessScale;
   uniform float uBandDensity;
   uniform float uKeyHue;
+  uniform float uBackdropMode;
   uniform vec2 uLensPos;
   uniform float uLensActive;
   uniform float uResolution;
@@ -340,9 +394,10 @@ const bodyFragment = /* glsl */ `
     skin *= (0.28 + 0.72 * pow(max(0.0001, diff), 1.25)) * (0.94 + (tooth - 0.5) * (0.08 + 0.16 * uBrightness));
     skin += uNextPalette[3] * sharpSpec * (0.04 + 0.10 * uBrightness);
 
-    // Faint warm/palette rim catch along silhouette edge.
+    // Faint warm/palette rim catch along silhouette edge (subdued on warm paper so edges stay crisp ink).
+    float isPaper = (uBackdropMode > 0.5 && uBackdropMode < 1.5) ? 1.0 : 0.0;
     vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.50);
-    skin += rimTint * fresnel * (0.22 + 0.18 * uEnergy);
+    skin += rimTint * fresnel * (0.22 + 0.18 * uEnergy) * mix(1.0, 0.25, isPaper);
 
     // Sharp amplitude-driven contour bands stepping outward from ridges.
     float amp = abs(field);
@@ -379,7 +434,9 @@ const bodyFragment = /* glsl */ `
     float bezel = 1.0 - smoothstep(0.0, 0.0045, abs(lensDist - ${(LENS_RADIUS - 0.002).toFixed(4)}));
     finalCol = mix(finalCol, vec3(0.94, 0.92, 0.86), bezel * uLensActive * 0.92);
 
-    float alpha = max(vBodyMask, inLens * 0.96);
+    float paperEdgeMask = smoothstep(0.08, 0.28, vBodyMask);
+    float bodyAlpha = mix(vBodyMask, paperEdgeMask, isPaper);
+    float alpha = max(bodyAlpha, inLens * 0.96);
     gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -437,6 +494,7 @@ const grainVertex = /* glsl */ `
 
 const grainFragment = /* glsl */ `
   uniform vec3 uGrainColors[4];
+  uniform float uBackdropMode;
   varying float vAlpha;
   varying float vPigment;
   varying float vSeed;
@@ -449,6 +507,10 @@ const grainFragment = /* glsl */ `
     int idx = int(vPigment + 0.5);
     vec3 col = uGrainColors[0];
     for (int i = 0; i < 4; i++) if (idx == i) col = uGrainColors[i];
+    if (uBackdropMode > 0.5 && uBackdropMode < 1.5) {
+      // Darken spore specks into rich graphite/ink dust so they stay legible on warm paper.
+      col = mix(col, vec3(0.10, 0.09, 0.08), 0.72);
+    }
     float edge = 1.0 - smoothstep(0.55, 0.88, r);
     gl_FragColor = vec4(col, vAlpha * edge);
     #include <tonemapping_fragment>
@@ -556,6 +618,7 @@ export class FinalArtwork {
   private fpsAccum = 0;
   private fpsFrames = 0;
   private displayedFps = 60;
+  private backdropMode: FinalBackdropMode = 'void';
 
   // Reveal Lens state
   private lensPos = new THREE.Vector2(0.5, 0.5);
@@ -609,6 +672,9 @@ export class FinalArtwork {
       vertexShader: backdropVertex,
       fragmentShader: backdropFragment,
       uniforms: {
+        uFieldTex: { value: this.bakeTarget.texture },
+        uNextPalette: { value: this.nextPaletteSlots },
+        uBackdropMode: { value: 0 },
         uBreathScale: { value: 1.0 },
         uEnergy: { value: 0 },
       },
@@ -635,6 +701,7 @@ export class FinalArtwork {
         uLoudnessScale: { value: 0.16 },
         uBandDensity: { value: 2.4 },
         uKeyHue: { value: this.keyHue },
+        uBackdropMode: { value: 0 },
         uPrevPalette: { value: this.prevPaletteSlots },
         uNextPalette: { value: this.nextPaletteSlots },
         uTransitionProgress: { value: 1 },
@@ -677,6 +744,7 @@ export class FinalArtwork {
       fragmentShader: grainFragment,
       uniforms: {
         uFieldTex: { value: this.bakeTarget.texture },
+        uBackdropMode: { value: 0 },
         uBreathScale: { value: 1.0 },
         uSwellStrength: { value: 0.24 },
         uPixels: { value: 760 },
@@ -751,6 +819,14 @@ export class FinalArtwork {
 
   setPaused(paused: boolean) {
     this.paused = paused;
+  }
+
+  setBackdropMode(mode: FinalBackdropMode) {
+    this.backdropMode = mode;
+    const val = mode === 'paper' ? 1 : mode === 'plate' ? 2 : 0;
+    this.backdropMaterial.uniforms.uBackdropMode.value = val;
+    this.bodyMaterial.uniforms.uBackdropMode.value = val;
+    this.grainMaterial.uniforms.uBackdropMode.value = val;
   }
 
   private resize = () => {
@@ -934,7 +1010,7 @@ export class FinalArtwork {
 
     // Subtle on-screen FPS readout in top-right corner of the canvas frame.
     ctx.save();
-    ctx.fillStyle = 'rgba(245, 242, 235, 0.45)';
+    ctx.fillStyle = this.backdropMode === 'paper' ? 'rgba(28, 25, 21, 0.58)' : 'rgba(245, 242, 235, 0.45)';
     ctx.font = '500 10px "SFMono-Regular", Consolas, monospace';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'top';

@@ -17,7 +17,7 @@ import { LoomArtwork } from './loomScene';
 import { HorizonArtwork } from './horizonScene';
 import { OpticsArtwork } from './opticsScene';
 import { MonumentArtwork } from './monumentScene';
-import { FinalArtwork } from './finalScene';
+import { FinalArtwork, type FinalBackdropMode } from './finalScene';
 
 const TEST_PRESETS = {
   strokes: {
@@ -65,6 +65,7 @@ export default function App() {
   const [coverName, setCoverName] = useState('ORIGINAL COVER');
   const [coverProfile, setCoverProfile] = useState<CoverVisualProfile | null>(null);
   const [mode, setMode] = useState<'final' | 'monument' | 'optics' | 'horizon' | 'flow04' | 'loom' | 'flow' | 'resonance' | 'physical'>('final');
+  const [finalBackdrop, setFinalBackdrop] = useState<FinalBackdropMode>('void');
   const audioFileRef = useRef<File | null>(null);
   const presetFilesRef = useRef<Partial<Record<'strokes' | 'nirvana', File>>>({});
   const autoLoadedRef = useRef(false);
@@ -171,6 +172,7 @@ export default function App() {
       created.setAudioSource(audioTrackRef.current ?? undefined);
       if (created instanceof Flow04Artwork && audioElementRef.current) created.bindPlayback(audioElementRef.current, () => setAudioPlaying(false));
       created.setAnalysis(analysis);
+      if (created instanceof FinalArtwork) created.setBackdropMode(finalBackdrop);
       if (created instanceof PhysicalPlateArtwork) created.setPlateParameters(plateParameters);
       created.setSettings(settings);
       created.setPaused(paused);
@@ -198,6 +200,11 @@ export default function App() {
     }
   }, [plateParameters]);
   useEffect(() => { artworkRef.current?.setPaused(paused); }, [paused]);
+  useEffect(() => {
+    if (artworkRef.current instanceof FinalArtwork) {
+      artworkRef.current.setBackdropMode(finalBackdrop);
+    }
+  }, [finalBackdrop, mode, profileForRenderer, page]);
   useEffect(() => {
     artworkRef.current?.setAnalysis(analysis);
   }, [analysis, mode, profileForRenderer, page]);
@@ -808,6 +815,16 @@ export default function App() {
               <button type="button" aria-pressed={mode === 'flow'} onClick={() => { setPaused(false); setMode('flow'); }}>FLOW STUDY</button>
               <button type="button" aria-pressed={mode === 'physical'} onClick={() => { setPaused(false); setMode('physical'); }}>RESONANCE</button>
             </div>
+            {mode === 'final' && (
+              <div className="backdrop-select">
+                <span className="canvas-mode-label">BACKDROP</span>
+                <div className="backdrop-switch" role="group" aria-label="Backdrop preset">
+                  <button type="button" aria-pressed={finalBackdrop === 'void'} onClick={() => setFinalBackdrop('void')}>A · VOID</button>
+                  <button type="button" aria-pressed={finalBackdrop === 'paper'} onClick={() => setFinalBackdrop('paper')}>C · PAPER</button>
+                  <button type="button" aria-pressed={finalBackdrop === 'plate'} onClick={() => setFinalBackdrop('plate')}>D · STAGE</button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </section>

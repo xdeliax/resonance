@@ -308,6 +308,12 @@ audio { display: none; }
 .test-track-presets button { background: transparent; border: 1px solid rgba(248, 247, 242, .32); color: rgba(248, 247, 242, .85); font: inherit; font-size: 8px; letter-spacing: .1em; padding: 7px 9px; cursor: pointer; transition: background .18s ease, color .18s ease, border-color .18s ease; }
 .test-track-presets button:hover:not(:disabled), .test-track-presets button[aria-pressed="true"] { border-color: #f8f7f2; background: #f8f7f2; color: #000; }
 .test-track-presets button:disabled { opacity: .45; cursor: wait; }
+.backdrop-select { display: grid; gap: 6px; margin-top: 10px; }
+.backdrop-switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid #f8f7f2; }
+.backdrop-switch button { border: 0; background: transparent; color: rgba(248, 247, 242, .85); font: inherit; font-size: 8px; letter-spacing: .09em; padding: 7px 6px; cursor: pointer; transition: background .18s ease, color .18s ease; }
+.backdrop-switch button + button { border-left: 1px solid #f8f7f2; }
+.backdrop-switch button:hover:not([aria-pressed="true"]) { background: rgba(248, 247, 242, .12); }
+.backdrop-switch button[aria-pressed="true"] { background: #f8f7f2; color: #000; }
 @container (max-width: 480px) {
   .canvas-mode-select .mode-switch { display: grid; grid-template-columns: 1fr 1fr; }
   .canvas-mode-select .mode-switch button { min-width: 0; border: 0; }
