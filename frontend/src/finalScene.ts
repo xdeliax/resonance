@@ -391,21 +391,24 @@ const grainVertex = /* glsl */ `
 
   void main() {
     vec2 uv = position.xy;
+    float burstLift = clamp(position.z, 0.0, 1.5);
     vec4 tex = texture2D(uFieldTex, uv);
-    float mask = tex.a;
-    float field = tex.r * mask;
+    float mask = max(tex.a, clamp(burstLift * 0.85, 0.0, 0.75));
+    float field = tex.r * tex.a;
 
     vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength);
-    bodyPos.z += 0.015;
+    bodyPos.z += 0.015 + burstLift * 0.34;
+    bodyPos.xy += (uv - 0.5) * (burstLift * 0.14);
 
     vec4 mvPos = modelViewMatrix * vec4(bodyPos, 1.0);
     float nearNode = 1.0 - smoothstep(0.02, 0.36, abs(field));
-    vAlpha = mask * clamp((0.26 + 0.58 * nearNode + 0.22 * uEnergy) * (0.52 + 0.48 * uBrightness), 0.14, 0.92);
+    float liftGlow = clamp(burstLift * 1.35, 0.0, 0.58);
+    vAlpha = mask * clamp((0.26 + 0.58 * nearNode + 0.22 * uEnergy + liftGlow) * (0.52 + 0.48 * uBrightness + liftGlow * 0.45), 0.14, 0.98);
     vPigment = aPigment;
     vSeed = aSeed.x;
 
     gl_Position = projectionMatrix * mvPos;
-    gl_PointSize = clamp((1.0 + aSeed.z * 1.4) * (uPixels / 820.0) * (3.8 / max(1.5, -mvPos.z)), 0.9, 3.2);
+    gl_PointSize = clamp((1.0 + aSeed.z * 1.4 + burstLift * 1.25) * (uPixels / 820.0) * (3.8 / max(1.5, -mvPos.z)), 0.9, 4.2);
   }
 `;
 
@@ -482,7 +485,9 @@ export class FinalArtwork {
   private grainMaterial: THREE.ShaderMaterial;
   private grainUv = new Float32Array(GRAIN_COUNT * 3);
   private grainVel = new Float32Array(GRAIN_COUNT * 2);
+  private grainVelZ = new Float32Array(GRAIN_COUNT);
   private grainSeed = new Float32Array(GRAIN_COUNT * 3);
+  private pendingGrainBurst = 0;
   private grainFieldGrid = new Float32Array(GRAIN_GRID_RES * GRAIN_GRID_RES * 3);
   private grainGridDirty = true;
 
@@ -778,17 +783,22 @@ export class FinalArtwork {
 
   private stepGrains(dt: number) {
     this.rebuildGrainGridIfNeeded();
-    const damping = Math.exp(-dt * (3.2 + (1 - this.energy) * 1.6));
-    const attract = 0.044 * (0.65 + 0.55 * this.energy);
+    const damping = Math.exp(-dt * (3.1 + (1 - this.energy) * 1.4));
+    const zDamping = Math.exp(-dt * 4.2);
+    const attract = 0.056 * (0.68 + 0.60 * this.energy);
     const N = GRAIN_GRID_RES;
     const maxIdx = N - 1;
     const grid = this.grainFieldGrid;
+    const burst = this.pendingGrainBurst;
+    this.pendingGrainBurst = 0;
 
     for (let i = 0; i < GRAIN_COUNT; i += 1) {
       const o3 = i * 3;
       const o2 = i * 2;
       const u = this.grainUv[o3];
       const v = this.grainUv[o3 + 1];
+      let z = this.grainUv[o3 + 2];
+      let vz = this.grainVelZ[i];
 
       // Bilinear lookup into 64x64 cached CPU Chladni grid (~30x faster than per-grain 12-mode trig).
       const gxCoord = u * maxIdx;
@@ -814,25 +824,57 @@ export class FinalArtwork {
       const gx = grid[i00 + 1] * w00 + grid[i10 + 1] * w10 + grid[i01 + 1] * w01 + grid[i11 + 1] * w11;
       const gy = grid[i00 + 2] * w00 + grid[i10 + 2] * w10 + grid[i01 + 2] * w01 + grid[i11 + 2] * w11;
 
-      const scale = clamp(-field / (gx * gx + gy * gy + 0.05), -2.2, 2.2);
-
       const s0 = this.grainSeed[o3];
-      const scatterAng = s0 * 62.83 + this.elapsed * 3.1;
-      const fx = scale * gx * attract - gy * 0.008 * (s0 - 0.5) + Math.cos(scatterAng) * this.grainScatter * 0.14;
-      const fy = scale * gy * attract + gx * 0.008 * (s0 - 0.5) + Math.sin(scatterAng) * this.grainScatter * 0.14;
+      const s1 = this.grainSeed[o3 + 1];
+      const s2 = this.grainSeed[o3 + 2];
 
-      let vx = clamp(this.grainVel[o2] * damping + fx * dt, -0.32, 0.32);
-      let vy = clamp(this.grainVel[o2 + 1] * damping + fy * dt, -0.32, 0.32);
+      let vx = this.grainVel[o2];
+      let vy = this.grainVel[o2 + 1];
+
+      // Onset burst: particles erupt outward off nodal lines & body rim, lifting off the surface.
+      if (burst > 0.01) {
+        const gLen = Math.hypot(gx, gy);
+        const nx = gLen > 0.01 ? gx / gLen : Math.cos(s0 * 62.83);
+        const ny = gLen > 0.01 ? gy / gLen : Math.sin(s0 * 62.83);
+        const side = s1 > 0.5 ? 1 : -1;
+        const dx = u - 0.5;
+        const dy = v - 0.5;
+        const rLen = Math.max(0.08, Math.hypot(dx, dy));
+        const rx = dx / rLen;
+        const ry = dy / rLen;
+        const scatterAng = s0 * 62.83 + this.elapsed * 7.1;
+
+        const kick = (0.45 + s2 * 0.95) * burst * 0.36;
+        vx += (nx * side * 0.58 + rx * 0.26 + Math.cos(scatterAng) * 0.24) * kick;
+        vy += (ny * side * 0.58 + ry * 0.26 + Math.sin(scatterAng) * 0.24) * kick;
+        vz += (0.38 + s2 * 0.72) * burst * 1.15;
+      }
+
+      // Chladni restoring pull pulls displaced particles steadily back onto nodal lines.
+      const settleBoost = 1.0 + Math.min(1.4, z * 1.8);
+      const scale = clamp(-field / (gx * gx + gy * gy + 0.05), -2.4, 2.4);
+      const scatterAng = s0 * 62.83 + this.elapsed * 3.1;
+      const fx = scale * gx * attract * settleBoost - gy * 0.008 * (s0 - 0.5) + Math.cos(scatterAng) * this.grainScatter * 0.08;
+      const fy = scale * gy * attract * settleBoost + gx * 0.008 * (s0 - 0.5) + Math.sin(scatterAng) * this.grainScatter * 0.08;
+
+      vx = clamp(vx * damping + fx * dt, -0.82, 0.82);
+      vy = clamp(vy * damping + fy * dt, -0.82, 0.82);
       let nu = u + vx * dt;
       let nv = v + vy * dt;
 
-      if (nu < 0.05 || nu > 0.95) { nu = clamp(nu, 0.05, 0.95); vx *= -0.4; }
-      if (nv < 0.05 || nv > 0.95) { nv = clamp(nv, 0.05, 0.95); vy *= -0.4; }
+      if (nu < 0.04 || nu > 0.96) { nu = clamp(nu, 0.04, 0.96); vx *= -0.4; }
+      if (nv < 0.04 || nv > 0.96) { nv = clamp(nv, 0.04, 0.96); vy *= -0.4; }
+
+      // Spring Z lift smoothly back down to the surface ridges.
+      vz = vz * zDamping - z * 10.5 * dt;
+      z = Math.max(0, Math.min(1.4, z + vz * dt));
 
       this.grainVel[o2] = vx;
       this.grainVel[o2 + 1] = vy;
+      this.grainVelZ[i] = vz;
       this.grainUv[o3] = nu;
       this.grainUv[o3 + 1] = nv;
+      this.grainUv[o3 + 2] = z;
     }
     (this.grainGeometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
   }
@@ -971,6 +1013,7 @@ export class FinalArtwork {
         const hit = clamp((onsetRising * 4.5 + features.high * 0.55) * Math.min(1.3, influence), 0, 1.3);
         this.iridescence = Math.max(this.iridescence, hit);
         this.grainScatter = Math.max(this.grainScatter, hit * 0.5);
+        this.pendingGrainBurst = Math.max(this.pendingGrainBurst, hit);
       }
     } else {
       this.lastOnset = 0;
