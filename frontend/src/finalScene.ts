@@ -13,9 +13,9 @@ import {
 import { chooseMaterialPalette, type MaterialPalette } from './materialPalette';
 import { sectionAt, signatureFromAnalysis, type SongSignature } from './songSignature';
 
-export type FinalBackdropMode = 'void' | 'paper' | 'plate';
-
 type AudioSource = { sample: () => AudioFeatures; readonly isPlaying?: boolean };
+
+export const VOID_OUTER_HEX = '#04070b';
 
 const MESH_SEGMENTS = 128;
 const BAKE_RES = 512;
@@ -38,9 +38,9 @@ const backdropVertex = /* glsl */ `
 `;
 
 const backdropFragment = /* glsl */ `
-  uniform sampler2D uFieldTex;
   uniform vec3 uNextPalette[5];
-  uniform float uBackdropMode; // 0 = A: Black Void + song-tinted light, 1 = C: Warm Paper, 2 = D: Dark Metal Plate Stage
+  uniform vec3 uOuterBg;
+  uniform float uAspect;
   uniform float uBreathScale;
   uniform float uEnergy;
   varying vec2 vUv;
@@ -52,68 +52,33 @@ const backdropFragment = /* glsl */ `
   }
 
   void main() {
-    vec2 p = vUv * 2.0 - 1.0;
+    // Keep the room glow and shadow aligned with the lower creature framing.
+    vec2 center = vec2(0.50, 0.54);
+    vec2 d = (vUv - center) * vec2(uAspect, 1.0);
+    float dist = length(d);
+
+    // Song-tinted room glow: brightest right behind the creature, fading smoothly into outer #04070b corners.
+    vec3 roomTint = mix(uNextPalette[1], uNextPalette[4], 0.22);
+    float lum = max(0.08, dot(roomTint, vec3(0.299, 0.587, 0.114)));
+    vec3 normTint = roomTint / lum;
+
+    float innerGlow = exp(-dist * dist * 4.2) * (0.16 + 0.14 * uEnergy);
+    float midWash = exp(-dist * dist * 1.15) * (0.10 + 0.08 * uEnergy);
+
+    // Protect lower-left text cluster contrast so white NOW PLAYING + title remain crisp on every song.
+    float llMask = smoothstep(0.10, 0.95, clamp(1.0 - vUv.x * 1.25, 0.0, 1.0) * clamp(1.0 - vUv.y * 1.35, 0.0, 1.0));
+    float contrastGuard = 1.0 - llMask * 0.58;
+
+    vec3 col = uOuterBg + normTint * (innerGlow + midWash) * contrastGuard;
+
+    // Subtle soft atmospheric shadow right below the hovering creature.
     float shadowScale = 1.0 - (uBreathScale - 1.0) * 2.5;
-    vec2 sPos = vec2(p.x / (0.62 * shadowScale), (p.y + 0.74) / 0.14);
-    float contactShadow = exp(-dot(sPos, sPos) * 2.1);
+    vec2 sPos = vec2(d.x / (0.28 * shadowScale), (d.y + 0.24) / 0.09);
+    float contactShadow = exp(-dot(sPos, sPos) * 2.4);
+    col *= (1.0 - contactShadow * 0.45);
 
-    vec3 col = vec3(0.0);
-
-    if (uBackdropMode < 0.5) {
-      // A: True OLED near-black void with subtle song-tinted room glow radiating behind the creature.
-      col = vec3(0.002, 0.0025, 0.0035);
-      vec3 roomTint = mix(uNextPalette[1], uNextPalette[4], 0.25);
-      // Normalize roomTint luminance slightly so both dark & bright covers produce an atmospheric room wash.
-      float lum = max(0.08, dot(roomTint, vec3(0.299, 0.587, 0.114)));
-      roomTint = roomTint / lum * 0.52;
-
-      float halo = length(vec2(p.x * 0.90, (p.y - 0.02) * 0.92));
-      float glowMask = exp(-halo * halo * 2.35) * (0.14 + 0.18 * uEnergy) + exp(-halo * halo * 6.2) * 0.06;
-      col += roomTint * glowMask;
-      col *= (1.0 - contactShadow * 0.65);
-      col += (hash(vUv * 860.0) - 0.5) * 0.007;
-    } else if (uBackdropMode < 1.5) {
-      // C: Warm archival specimen paper with soft cotton grain and floating contact shadow.
-      float grain = hash(vUv * 640.0) - 0.5;
-      float vignette = smoothstep(0.35, 1.42, length(p));
-      col = mix(vec3(0.928, 0.904, 0.852), vec3(0.865, 0.836, 0.778), vignette * 0.68);
-      col += grain * 0.018;
-
-      // Ambient lift shadow beneath the organism so it hovers crisply off the specimen sheet.
-      vec2 dropPos = vec2(p.x / (0.58 * shadowScale), (p.y + 0.06) / 0.64);
-      float softShadow = exp(-dot(dropPos, dropPos) * 2.2) * 0.12;
-      col *= (1.0 - contactShadow * 0.26 - softShadow);
-    } else {
-      // D: Visible dark restrained anodized metal Chladni stage plate with etched nodal sand imprint.
-      col = vec3(0.005, 0.006, 0.008);
-      float boxDist = max(abs(p.x), abs(p.y));
-      float inStage = 1.0 - smoothstep(0.84, 0.865, boxDist);
-      float bevel = (1.0 - smoothstep(0.0, 0.009, abs(boxDist - 0.85)));
-
-      // Brushed dark graphite plate with subtle diagonal radial sheen + fine sand-line trace from live field.
-      float sheen = exp(-length(p - vec2(-0.18, 0.22)) * 1.45) * 0.036;
-      float brushed = (hash(vec2(vUv.x * 160.0, vUv.y * 920.0)) - 0.5) * 0.010;
-      vec3 plateMetal = vec3(0.030, 0.033, 0.039) + sheen + brushed;
-
-      // Map plate stage coordinates cleanly across [-0.85, 0.85] -> [0, 1] field UV.
-      vec2 stageUv = clamp((p / 1.70) + 0.5, 0.0, 1.0);
-      vec4 baked = texture2D(uFieldTex, stageUv);
-      float gradMag = max(length(baked.gb), 0.22);
-      float sd = abs(baked.r) / gradMag;
-      float stageLine = (1.0 - smoothstep(0.0022, 0.0065, sd)) * inStage;
-      vec3 sandTint = mix(vec3(0.24, 0.26, 0.29), mix(uNextPalette[1], uNextPalette[3], 0.45), 0.28);
-      plateMetal = mix(plateMetal, sandTint, stageLine * (0.24 + 0.22 * uEnergy));
-
-      // Subtle concentric engraved stage rings.
-      float ring = 1.0 - smoothstep(0.0, 0.0035, abs(length(p) - 0.72));
-      plateMetal += vec3(0.035, 0.038, 0.044) * ring;
-
-      col = mix(col, plateMetal, inStage);
-      col += vec3(0.075, 0.080, 0.090) * bevel * 0.75;
-      col *= (1.0 - contactShadow * 0.72 * inStage);
-      col += (hash(vUv * 860.0) - 0.5) * 0.008;
-    }
-
+    // Full-frame film grain pass over the dark room backdrop.
+    col += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.016;
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -213,20 +178,35 @@ const bakeFragment = /* glsl */ `
 `;
 
 const bodyPosGlsl = /* glsl */ `
-  vec3 evalBodyPosFromTex(vec2 uv, sampler2D fieldTex, float breathScale, float swellStrength) {
+  vec3 evalBodyPosFromTex(
+    vec2 uv,
+    sampler2D fieldTex,
+    float breathScale,
+    float swellStrength,
+    float timeVal,
+    float bassMass
+  ) {
     vec2 p = uv * 2.0 - 1.0;
     vec4 tex = texture2D(fieldTex, uv);
     float mask = tex.a;
     float field = tex.r * mask;
 
     float r = length(p);
+    // Step 3: Subtle ~8-10% silhouette morph tapered toward the outer edge so interior pattern & ridges stay razor sharp.
+    float ang = atan(p.y, p.x);
+    float waveA = sin(ang * 2.0 + timeVal * 0.44) * cos(ang * 3.0 - timeVal * 0.31);
+    float waveB = sin(ang * 5.0 - timeVal * 0.37 + 1.4) * 0.45;
+    float rimTaper = smoothstep(0.20, 0.86, r) * mask;
+    float radialMorph = 1.0 + rimTaper * (waveA * 0.052 + waveB * 0.022 + bassMass * 0.032 + clamp(tex.r, -1.0, 1.0) * 0.022);
+
     float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * 0.62;
     float drapeFold = sin(p.x * 2.4 - p.y * 1.8 + 0.6) * 0.24 * mask;
-    float creaseIndent = (1.0 - smoothstep(0.0, 0.065, abs(field))) * 0.09 * mask;
+    float creaseIndent = (1.0 - smoothstep(0.0, 0.065, abs(field))) * 0.085 * mask;
 
-    float x = (p.x * 1.48 + sin(p.y * 2.2 + drapeFold * 1.8) * 0.16 * mask) * breathScale;
-    float y = (p.y * 1.58 + cos(p.x * 2.0 - drapeFold * 1.5) * 0.12 * mask + 0.08) * breathScale;
-    float z = (dome + drapeFold + field * swellStrength - creaseIndent) * breathScale;
+    float x = ((p.x * 1.48 + sin(p.y * 2.2 + drapeFold * 1.8) * 0.16 * mask) * radialMorph) * breathScale;
+    float y = ((p.y * 1.58 + cos(p.x * 2.0 - drapeFold * 1.5) * 0.12 * mask) * radialMorph + 0.06) * breathScale;
+    // Keep plate swell small so ridges remain raised and sharp.
+    float z = (dome + drapeFold + field * swellStrength * 0.72 - creaseIndent) * breathScale;
     return vec3(x, y, z);
   }
 `;
@@ -235,6 +215,8 @@ const bodyVertex = /* glsl */ `
   uniform sampler2D uFieldTex;
   uniform float uBreathScale;
   uniform float uSwellStrength;
+  uniform float uTime;
+  uniform float uBassMass;
 
   varying vec2 vUv;
   varying vec3 vNormal;
@@ -247,10 +229,10 @@ const bodyVertex = /* glsl */ `
     vUv = uv;
     vBodyMask = texture2D(uFieldTex, uv).a;
 
-    vec3 pos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength);
+    vec3 pos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass);
     float eps = 0.014;
-    vec3 px = evalBodyPosFromTex(uv + vec2(eps, 0.0), uFieldTex, uBreathScale, uSwellStrength);
-    vec3 py = evalBodyPosFromTex(uv + vec2(0.0, eps), uFieldTex, uBreathScale, uSwellStrength);
+    vec3 px = evalBodyPosFromTex(uv + vec2(eps, 0.0), uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass);
+    vec3 py = evalBodyPosFromTex(uv + vec2(0.0, eps), uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass);
     vNormal = normalize(cross(px - pos, py - pos));
     if (vNormal.z < 0.0) vNormal = -vNormal;
 
@@ -273,10 +255,9 @@ const bodyFragment = /* glsl */ `
   uniform float uLoudnessScale;
   uniform float uBandDensity;
   uniform float uKeyHue;
-  uniform float uBackdropMode;
   uniform vec2 uLensPos;
   uniform float uLensActive;
-  uniform float uResolution;
+  uniform vec2 uResolution;
 
   varying vec2 vUv;
   varying vec3 vNormal;
@@ -344,8 +325,10 @@ const bodyFragment = /* glsl */ `
   }
 
   void main() {
-    vec2 screenUv = gl_FragCoord.xy / max(1.0, uResolution);
-    float lensDist = length(screenUv - uLensPos);
+    vec2 res = max(vec2(1.0), uResolution);
+    vec2 screenUv = gl_FragCoord.xy / res;
+    float aspect = res.x / res.y;
+    float lensDist = length(vec2((screenUv.x - uLensPos.x) * aspect, screenUv.y - uLensPos.y));
     float inLens = (1.0 - smoothstep(${(LENS_RADIUS - 0.008).toFixed(4)}, ${LENS_RADIUS.toFixed(4)}, lensDist)) * uLensActive;
 
     if (vBodyMask < 0.03 && inLens < 0.02) discard;
@@ -394,10 +377,9 @@ const bodyFragment = /* glsl */ `
     skin *= (0.28 + 0.72 * pow(max(0.0001, diff), 1.25)) * (0.94 + (tooth - 0.5) * (0.08 + 0.16 * uBrightness));
     skin += uNextPalette[3] * sharpSpec * (0.04 + 0.10 * uBrightness);
 
-    // Faint warm/palette rim catch along silhouette edge (subdued on warm paper so edges stay crisp ink).
-    float isPaper = (uBackdropMode > 0.5 && uBackdropMode < 1.5) ? 1.0 : 0.0;
+    // Faint warm/palette rim catch along silhouette edge.
     vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.50);
-    skin += rimTint * fresnel * (0.22 + 0.18 * uEnergy) * mix(1.0, 0.25, isPaper);
+    skin += rimTint * fresnel * (0.22 + 0.18 * uEnergy);
 
     // Sharp amplitude-driven contour bands stepping outward from ridges.
     float amp = abs(field);
@@ -434,9 +416,10 @@ const bodyFragment = /* glsl */ `
     float bezel = 1.0 - smoothstep(0.0, 0.0045, abs(lensDist - ${(LENS_RADIUS - 0.002).toFixed(4)}));
     finalCol = mix(finalCol, vec3(0.94, 0.92, 0.86), bezel * uLensActive * 0.92);
 
-    float paperEdgeMask = smoothstep(0.08, 0.28, vBodyMask);
-    float bodyAlpha = mix(vBodyMask, paperEdgeMask, isPaper);
-    float alpha = max(bodyAlpha, inLens * 0.96);
+    // Unified final film grain across the organism matching the room void.
+    finalCol += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.015;
+
+    float alpha = max(vBodyMask, inLens * 0.96);
     gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -447,6 +430,8 @@ const grainVertex = /* glsl */ `
   uniform sampler2D uFieldTex;
   uniform float uBreathScale;
   uniform float uSwellStrength;
+  uniform float uTime;
+  uniform float uBassMass;
   uniform float uPixels;
   uniform float uBrightness;
   uniform float uEnergy;
@@ -476,7 +461,7 @@ const grainVertex = /* glsl */ `
     float haloAlpha = 1.0 - smoothstep(0.68, 0.98, bodyDist);
     float mask = clamp(max(tex.a, haloAlpha * (0.45 + 0.45 * burstLift)), 0.0, 1.0) * haloAlpha;
 
-    vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength);
+    vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass);
     bodyPos.z += 0.015 + burstLift * 0.28;
     bodyPos.xy += bq * (burstLift * 0.06);
 
@@ -488,13 +473,12 @@ const grainVertex = /* glsl */ `
     vSeed = aSeed.x;
 
     gl_Position = projectionMatrix * mvPos;
-    gl_PointSize = clamp((0.95 + aSeed.z * 1.35 + burstLift * 1.10) * (uPixels / 820.0) * (3.8 / max(1.5, -mvPos.z)), 0.85, 3.8);
+    gl_PointSize = clamp((0.95 + aSeed.z * 1.35 + burstLift * 1.10) * (uPixels / 820.0) * (4.4 / max(2.2, -mvPos.z)), 0.85, 3.8);
   }
 `;
 
 const grainFragment = /* glsl */ `
   uniform vec3 uGrainColors[4];
-  uniform float uBackdropMode;
   varying float vAlpha;
   varying float vPigment;
   varying float vSeed;
@@ -507,10 +491,6 @@ const grainFragment = /* glsl */ `
     int idx = int(vPigment + 0.5);
     vec3 col = uGrainColors[0];
     for (int i = 0; i < 4; i++) if (idx == i) col = uGrainColors[i];
-    if (uBackdropMode > 0.5 && uBackdropMode < 1.5) {
-      // Darken spore specks into rich graphite/ink dust so they stay legible on warm paper.
-      col = mix(col, vec3(0.10, 0.09, 0.08), 0.72);
-    }
     float edge = 1.0 - smoothstep(0.55, 0.88, r);
     gl_FragColor = vec4(col, vAlpha * edge);
     #include <tonemapping_fragment>
@@ -618,12 +598,15 @@ export class FinalArtwork {
   private fpsAccum = 0;
   private fpsFrames = 0;
   private displayedFps = 60;
-  private backdropMode: FinalBackdropMode = 'void';
+  private showFps = false;
 
   // Reveal Lens state
   private lensPos = new THREE.Vector2(0.5, 0.5);
   private lensTarget = 0;
   private lensActive = 0;
+  private pointerInside = false;
+  private hoverOutline = Array.from({ length: 64 }, () => new THREE.Vector2());
+  private hoverPoint = new THREE.Vector3();
 
   private observer: ResizeObserver;
   private readonly onResize = () => this.resize();
@@ -636,7 +619,7 @@ export class FinalArtwork {
     this.nextPaletteSlots = makePaletteSlots(this.palette, 0);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setClearColor('#050608');
+    this.renderer.setClearColor(VOID_OUTER_HEX);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.domElement.setAttribute(
       'aria-label',
@@ -672,9 +655,9 @@ export class FinalArtwork {
       vertexShader: backdropVertex,
       fragmentShader: backdropFragment,
       uniforms: {
-        uFieldTex: { value: this.bakeTarget.texture },
         uNextPalette: { value: this.nextPaletteSlots },
-        uBackdropMode: { value: 0 },
+        uOuterBg: { value: new THREE.Color(VOID_OUTER_HEX) },
+        uAspect: { value: 1.6 },
         uBreathScale: { value: 1.0 },
         uEnergy: { value: 0 },
       },
@@ -693,21 +676,21 @@ export class FinalArtwork {
         uFieldTex: { value: this.bakeTarget.texture },
         uAmps: { value: this.tracker.amps },
         uBreathScale: { value: 1.0 },
-        uSwellStrength: { value: 0.24 },
+        uSwellStrength: { value: 0.18 },
         uFlowTime: { value: 0 },
         uTime: { value: 0 },
+        uBassMass: { value: 0.14 },
         uEnergy: { value: 0 },
         uBrightness: { value: 0.25 },
         uLoudnessScale: { value: 0.16 },
         uBandDensity: { value: 2.4 },
         uKeyHue: { value: this.keyHue },
-        uBackdropMode: { value: 0 },
         uPrevPalette: { value: this.prevPaletteSlots },
         uNextPalette: { value: this.nextPaletteSlots },
         uTransitionProgress: { value: 1 },
         uLensPos: { value: this.lensPos },
         uLensActive: { value: 0 },
-        uResolution: { value: 760 },
+        uResolution: { value: new THREE.Vector2(1280, 800) },
       },
       transparent: true,
       depthTest: true,
@@ -744,9 +727,10 @@ export class FinalArtwork {
       fragmentShader: grainFragment,
       uniforms: {
         uFieldTex: { value: this.bakeTarget.texture },
-        uBackdropMode: { value: 0 },
         uBreathScale: { value: 1.0 },
-        uSwellStrength: { value: 0.24 },
+        uSwellStrength: { value: 0.18 },
+        uTime: { value: 0 },
+        uBassMass: { value: 0.14 },
         uPixels: { value: 760 },
         uBrightness: { value: 0.25 },
         uEnergy: { value: 0 },
@@ -789,12 +773,59 @@ export class FinalArtwork {
       clamp((e.clientX - r.left) / r.width),
       clamp(1 - (e.clientY - r.top) / r.height),
     );
-    this.lensTarget = 1;
+    this.pointerInside = true;
   };
 
   private onPointerLeave = () => {
+    this.pointerInside = false;
     this.lensTarget = 0;
   };
+
+  private updateLensHover(dt: number) {
+    this.lensTarget = 0;
+    if (this.pointerInside) {
+      const w = this.host.clientWidth, h = this.host.clientHeight;
+      const mx = this.lensPos.x * w, my = this.lensPos.y * h;
+      this.camera.updateMatrixWorld();
+      // A coarse silhouette proxy follows the shader's waist, dome, drape,
+      // breathing and rim morph. A small proximity margin covers its fine edge noise.
+      for (let i = 0; i < this.hoverOutline.length; i++) {
+        const angle = i / this.hoverOutline.length * Math.PI * 2;
+        const cx = Math.cos(angle), cy = Math.sin(angle);
+        let lo = 0, hi = Math.min(1 / Math.max(Math.abs(cx), .001), 1 / Math.max(Math.abs(cy), .001));
+        for (let j = 0; j < 12; j++) {
+          const r = (lo + hi) * .5, x = cx * r, y = cy * r;
+          const waist = 1 + .22 * Math.sin(y * 2.6 + .55) - .14 * y;
+          const d = Math.hypot(x / waist + .09 * Math.sin(y * 1.9 - .4), y * .92 - .06 * x);
+          if (d < .83) lo = r; else hi = r;
+        }
+        const r = (lo + hi) * .5, x = cx * r, y = cy * r;
+        const mask = 1 - smoothstepJS(.66, .88, .83);
+        const drape = Math.sin(x * 2.4 - y * 1.8 + .6) * .24 * mask;
+        const waveA = Math.sin(angle * 2 + this.elapsed * .44) * Math.cos(angle * 3 - this.elapsed * .31);
+        const waveB = Math.sin(angle * 5 - this.elapsed * .37 + 1.4) * .45;
+        const morph = 1 + smoothstepJS(.20, .86, r) * mask * (waveA * .052 + waveB * .022 + this.bassMass * .032);
+        this.hoverPoint.set(
+          (x * 1.48 + Math.sin(y * 2.2 + drape * 1.8) * .16 * mask) * morph * this.breathScalePos,
+          ((y * 1.58 + Math.cos(x * 2 - drape * 1.5) * .12 * mask) * morph + .06) * this.breathScalePos,
+          (Math.cos(Math.min(r * 1.12, Math.PI * .5)) * .62 + drape) * this.breathScalePos,
+        ).project(this.camera);
+        this.hoverOutline[i].set((this.hoverPoint.x + 1) * .5 * w, (this.hoverPoint.y + 1) * .5 * h);
+      }
+      let inside = false, distanceSquared = Infinity;
+      for (let i = 0, j = this.hoverOutline.length - 1; i < this.hoverOutline.length; j = i++) {
+        const a = this.hoverOutline[j], b = this.hoverOutline[i];
+        if ((a.y > my) !== (b.y > my) && mx < (b.x - a.x) * (my - a.y) / (b.y - a.y) + a.x) inside = !inside;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const t = clamp(((mx - a.x) * dx + (my - a.y) * dy) / Math.max(dx * dx + dy * dy, .0001));
+        distanceSquared = Math.min(distanceSquared, (mx - a.x - t * dx) ** 2 + (my - a.y - t * dy) ** 2);
+      }
+      const margin = clamp(h * .025, 12, 28);
+      this.lensTarget = inside || distanceSquared <= margin * margin ? 1 : 0;
+    }
+    this.lensActive += (this.lensTarget - this.lensActive) * (1 - Math.exp(-dt * 14));
+    this.bodyMaterial.uniforms.uLensActive.value = this.lensActive;
+  }
 
   setAudioSource(source?: AudioSource) {
     this.audioSource = source;
@@ -821,27 +852,29 @@ export class FinalArtwork {
     this.paused = paused;
   }
 
-  setBackdropMode(mode: FinalBackdropMode) {
-    this.backdropMode = mode;
-    const val = mode === 'paper' ? 1 : mode === 'plate' ? 2 : 0;
-    this.backdropMaterial.uniforms.uBackdropMode.value = val;
-    this.bodyMaterial.uniforms.uBackdropMode.value = val;
-    this.grainMaterial.uniforms.uBackdropMode.value = val;
+  setShowFps(visible: boolean) {
+    this.showFps = visible;
   }
 
   private resize = () => {
-    const size = Math.max(1, Math.min(this.host.clientWidth, this.host.clientHeight));
+    const w = Math.max(1, this.host.clientWidth);
+    const h = Math.max(1, this.host.clientHeight);
     const dpr = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
     this.renderer.setPixelRatio(dpr);
-    this.renderer.setSize(size, size, false);
+    this.renderer.setSize(w, h, false);
 
-    this.lensCanvas.width = Math.round(size * dpr);
-    this.lensCanvas.height = Math.round(size * dpr);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+
+    this.lensCanvas.width = Math.round(w * dpr);
+    this.lensCanvas.height = Math.round(h * dpr);
     this.lensCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pixelDim = this.renderer.domElement.width;
-    this.bodyMaterial.uniforms.uResolution.value = pixelDim;
-    this.grainMaterial.uniforms.uPixels.value = pixelDim;
+    const pixelW = this.renderer.domElement.width;
+    const pixelH = this.renderer.domElement.height;
+    (this.bodyMaterial.uniforms.uResolution.value as THREE.Vector2).set(pixelW, pixelH);
+    this.backdropMaterial.uniforms.uAspect.value = w / h;
+    this.grainMaterial.uniforms.uPixels.value = pixelH;
 
     this.bakeField();
     this.renderer.render(this.scene, this.camera);
@@ -1004,24 +1037,27 @@ export class FinalArtwork {
   }
 
   private drawLensHud() {
-    const size = Math.max(1, Math.min(this.host.clientWidth, this.host.clientHeight));
+    const w = Math.max(1, this.host.clientWidth);
+    const h = Math.max(1, this.host.clientHeight);
     const ctx = this.lensCtx;
-    ctx.clearRect(0, 0, size, size);
+    ctx.clearRect(0, 0, w, h);
 
-    // Subtle on-screen FPS readout in top-right corner of the canvas frame.
-    ctx.save();
-    ctx.fillStyle = this.backdropMode === 'paper' ? 'rgba(28, 25, 21, 0.58)' : 'rgba(245, 242, 235, 0.45)';
-    ctx.font = '500 10px "SFMono-Regular", Consolas, monospace';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'top';
-    ctx.fillText(`${this.displayedFps} FPS`, size - 14, 14);
-    ctx.restore();
+    // FPS readout stays hidden unless debug mode (D key) is toggled on.
+    if (this.showFps) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(245, 242, 235, 0.55)';
+      ctx.font = '500 10px "SFMono-Regular", Consolas, monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`${this.displayedFps} FPS`, w - 28, 72);
+      ctx.restore();
+    }
 
     if (this.lensActive < 0.02) return;
 
-    const cx = this.lensPos.x * size;
-    const cy = (1 - this.lensPos.y) * size;
-    const r = LENS_RADIUS * size;
+    const cx = this.lensPos.x * w;
+    const cy = (1 - this.lensPos.y) * h;
+    const r = LENS_RADIUS * h;
 
     ctx.save();
     ctx.globalAlpha = this.lensActive;
@@ -1085,7 +1121,12 @@ export class FinalArtwork {
     }
 
     const features = this.audioSource?.sample();
-    if (this.paused) return;
+    if (this.paused) {
+      this.updateLensHover(dt);
+      this.renderer.render(this.scene, this.camera);
+      this.drawLensHud();
+      return;
+    }
 
     this.elapsed += dt;
     const playing = Boolean(this.audioSource?.isPlaying && features);
@@ -1166,13 +1207,13 @@ export class FinalArtwork {
     }
 
     this.flowTime += dt * (0.16 + this.energy * 0.48) * (0.4 + this.settings.flowStrength * 0.75);
-    this.lensActive += (this.lensTarget - this.lensActive) * (1 - Math.exp(-dt * 14));
     this.stepGrains(dt);
 
     // Bake 512x512 Chladni height & gradient texture once per frame.
     this.bakeField();
 
-    const swellStrength = (0.20 + this.bassMass * 0.36 + this.energy * 0.24) * (0.45 + this.settings.flowStrength * 0.65);
+    // Keep plate swell restrained so nodal ridges stay crisp and prominent.
+    const swellStrength = (0.14 + this.bassMass * 0.22 + this.energy * 0.16) * (0.45 + this.settings.flowStrength * 0.55);
 
     const bu = this.backdropMaterial.uniforms;
     bu.uBreathScale.value = this.breathScalePos;
@@ -1187,6 +1228,7 @@ export class FinalArtwork {
     mu.uSwellStrength.value = swellStrength;
     mu.uFlowTime.value = this.flowTime;
     mu.uTime.value = this.elapsed;
+    mu.uBassMass.value = this.bassMass;
     mu.uEnergy.value = this.energy;
     mu.uBrightness.value = this.brightness;
     mu.uLoudnessScale.value = this.loudnessScale;
@@ -1198,14 +1240,18 @@ export class FinalArtwork {
     const gu = this.grainMaterial.uniforms;
     gu.uBreathScale.value = this.breathScalePos;
     gu.uSwellStrength.value = swellStrength;
+    gu.uTime.value = this.elapsed;
+    gu.uBassMass.value = this.bassMass;
     gu.uBrightness.value = this.brightness;
     gu.uEnergy.value = this.energy;
 
-    const orbitAngle = Math.sin(this.elapsed * 0.16) * 0.24;
-    const camY = 0.24 + Math.cos(this.elapsed * 0.12) * 0.18;
-    const camDist = 4.9 - this.energy * 0.32;
+    // Larger framing; raising the camera's aim places the creature lower on screen.
+    const orbitAngle = Math.sin(this.elapsed * 0.16) * 0.22;
+    const camY = -0.34 + Math.cos(this.elapsed * 0.12) * 0.14;
+    const camDist = 5.0 - this.energy * 0.24;
     this.camera.position.set(Math.sin(orbitAngle) * camDist, camY, Math.cos(orbitAngle) * camDist);
-    this.camera.lookAt(0, 0.04, 0);
+    this.camera.lookAt(0, -0.10, 0);
+    this.updateLensHover(dt);
 
     this.renderer.render(this.scene, this.camera);
     this.drawLensHud();

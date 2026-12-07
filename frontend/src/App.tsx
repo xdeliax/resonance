@@ -17,7 +17,7 @@ import { LoomArtwork } from './loomScene';
 import { HorizonArtwork } from './horizonScene';
 import { OpticsArtwork } from './opticsScene';
 import { MonumentArtwork } from './monumentScene';
-import { FinalArtwork, type FinalBackdropMode } from './finalScene';
+import { FinalArtwork, VOID_OUTER_HEX } from './finalScene';
 
 const TEST_PRESETS = {
   strokes: {
@@ -65,7 +65,10 @@ export default function App() {
   const [coverName, setCoverName] = useState('ORIGINAL COVER');
   const [coverProfile, setCoverProfile] = useState<CoverVisualProfile | null>(null);
   const [mode, setMode] = useState<'final' | 'monument' | 'optics' | 'horizon' | 'flow04' | 'loom' | 'flow' | 'resonance' | 'physical'>('final');
-  const [finalBackdrop, setFinalBackdrop] = useState<FinalBackdropMode>('void');
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [playbackClock, setPlaybackClock] = useState({ current: 0, duration: 0 });
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const [titleLayout, setTitleLayout] = useState<{ fontSize: number | null; wrap: boolean }>({ fontSize: null, wrap: false });
   const audioFileRef = useRef<File | null>(null);
   const presetFilesRef = useRef<Partial<Record<'strokes' | 'nirvana', File>>>({});
   const autoLoadedRef = useRef(false);
@@ -172,7 +175,7 @@ export default function App() {
       created.setAudioSource(audioTrackRef.current ?? undefined);
       if (created instanceof Flow04Artwork && audioElementRef.current) created.bindPlayback(audioElementRef.current, () => setAudioPlaying(false));
       created.setAnalysis(analysis);
-      if (created instanceof FinalArtwork) created.setBackdropMode(finalBackdrop);
+      if (created instanceof FinalArtwork) created.setShowFps(debugOpen);
       if (created instanceof PhysicalPlateArtwork) created.setPlateParameters(plateParameters);
       created.setSettings(settings);
       created.setPaused(paused);
@@ -202,9 +205,53 @@ export default function App() {
   useEffect(() => { artworkRef.current?.setPaused(paused); }, [paused]);
   useEffect(() => {
     if (artworkRef.current instanceof FinalArtwork) {
-      artworkRef.current.setBackdropMode(finalBackdrop);
+      artworkRef.current.setShowFps(debugOpen);
     }
-  }, [finalBackdrop, mode, profileForRenderer, page]);
+  }, [debugOpen, mode, profileForRenderer, page]);
+  useEffect(() => {
+    if (page !== 'artwork') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
+      if (event.key === 'd' || event.key === 'D') {
+        setDebugOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [page]);
+  useEffect(() => {
+    if (page !== 'artwork' || mode !== 'final') return;
+    const prevBg = document.body.style.backgroundColor;
+    document.body.style.backgroundColor = VOID_OUTER_HEX;
+    return () => {
+      document.body.style.backgroundColor = prevBg;
+    };
+  }, [page, mode]);
+  useEffect(() => {
+    if (page !== 'artwork' || mode !== 'final') return;
+    const el = titleRef.current;
+    if (!el) return;
+    const fitTitle = () => {
+      const vw = window.innerWidth;
+      const targetMax = Math.max(24, Math.min(64, vw * (64 / 2400)));
+      const floorSize = Math.max(22, Math.min(28, targetMax * 0.65));
+      el.style.whiteSpace = 'nowrap';
+      let size = targetMax;
+      el.style.fontSize = `${size}px`;
+      while (el.scrollWidth > el.clientWidth + 2 && size > floorSize) {
+        size -= 2;
+        el.style.fontSize = `${size}px`;
+      }
+      const needsWrap = el.scrollWidth > el.clientWidth + 2;
+      if (needsWrap) el.style.whiteSpace = 'normal';
+      setTitleLayout({ fontSize: size, wrap: needsWrap });
+    };
+    fitTitle();
+    window.addEventListener('resize', fitTitle);
+    return () => window.removeEventListener('resize', fitTitle);
+  }, [audioName, page, mode]);
   useEffect(() => {
     artworkRef.current?.setAnalysis(analysis);
   }, [analysis, mode, profileForRenderer, page]);
@@ -502,6 +549,51 @@ export default function App() {
     }
   };
 
+  const waveformBars = (() => {
+    const count = 160;
+    const feats = analysis?.features;
+    if (!feats?.rms?.length) {
+      return Array.from({ length: count }, (_, idx) => {
+        const wave = 0.22 + 0.16 * Math.abs(Math.sin(idx * 0.27)) + 0.08 * Math.cos(idx * 0.61);
+        return Math.min(1, Math.max(0.12, wave));
+      });
+    }
+    const rms = feats.rms;
+    const onset = feats.onsetStrength ?? [];
+    const maxRms = Math.max(0.05, ...rms);
+    return Array.from({ length: count }, (_, i) => {
+      const start = Math.floor((i / count) * rms.length);
+      const end = Math.max(start + 1, Math.floor(((i + 1) / count) * rms.length));
+      let peak = 0;
+      for (let j = start; j < end; j += 1) {
+        const v = ((rms[j] ?? 0) / maxRms) * 0.78 + (onset[j] ?? 0) * 0.34;
+        if (v > peak) peak = v;
+      }
+      return Math.min(1, Math.max(0.12, peak));
+    });
+  })();
+
+  const totalSeconds =
+    playbackClock.duration > 0
+      ? playbackClock.duration
+      : analysis?.audio.durationSeconds ?? 0;
+  const elapsedSeconds =
+    audioPlaying && audioFeatures.playbackTime > 0
+      ? audioFeatures.playbackTime
+      : playbackClock.current;
+  const scrubProgress = totalSeconds > 0 ? Math.min(1, Math.max(0, elapsedSeconds / totalSeconds)) : 0;
+
+  const seekFromPointer = (clientX: number, target: HTMLElement) => {
+    const track = audioTrackRef.current;
+    if (!track || totalSeconds <= 0) return;
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const nextTime = ratio * totalSeconds;
+    track.seek(nextTime);
+    setPlaybackClock({ current: nextTime, duration: totalSeconds });
+  };
+
   const replayFlow04Passage = async () => {
     const artwork = artworkRef.current;
     if (!(artwork instanceof Flow04Artwork)) return;
@@ -570,7 +662,138 @@ export default function App() {
 
   return (
     <>
-    {page === 'artwork' ? <main className="page-shell">
+    {page === 'artwork' && mode === 'final' ? (
+      <main className="final-stage-shell">
+        <div className="final-canvas-bg" ref={mountRef} aria-label="Full-viewport organism artwork" />
+        {error && <div className="fallback" role="alert"><span className="fallback-mark">R</span><p>{error}</p></div>}
+
+        <header className="landing-nav canvas-nav final-nav">
+          <button className="landing-brand" type="button" onClick={() => showLanding('top')}>RESONANCE</button>
+          <nav aria-label="Main navigation">
+            <a href="/canvas" aria-current="page" onClick={(event) => event.preventDefault()}>CANVAS</a>
+            <a href="/#about" onClick={(event) => { event.preventDefault(); showLanding('about'); }}>ABOUT</a>
+          </nav>
+          <aside className="final-song-presets" aria-label="Test song presets">
+          <div className="test-track-presets final-preset-pills" role="group" aria-label="Test song presets">
+            <button type="button" aria-pressed={coverUrl === '/assets/cover1.jpeg'} onClick={() => void selectTestPreset('strokes')} disabled={loadingTrack}>
+              THE ADULTS ARE TALKING
+            </button>
+            <button type="button" aria-pressed={coverUrl === '/assets/nirvana-cover.jpg'} onClick={() => void selectTestPreset('nirvana')} disabled={loadingTrack}>
+              SMELLS LIKE TEEN SPIRIT
+            </button>
+          </div>
+          </aside>
+        </header>
+
+        <section className="final-bottom-hud" aria-label="Now playing controls">
+          <div className="final-now-playing">
+            <label className="final-cover-frame" title="Choose a cover image">
+              <img src={coverUrl} alt={coverName} />
+              <span>CHANGE COVER</span>
+              <input type="file" accept="image/*" onChange={loadCover} aria-label="Choose a cover image" />
+            </label>
+            <div className="final-title-block">
+              <p className="final-kicker">NOW PLAYING</p>
+              <h1
+                ref={titleRef}
+                className={`final-title${titleLayout.wrap ? ' is-wrapped' : ''}`}
+                style={titleLayout.fontSize ? { fontSize: `${titleLayout.fontSize}px` } : undefined}
+              >
+                {audioName ?? 'The Adults Are Talking'}
+              </h1>
+              <p className="final-artist">{audioArtist}</p>
+            </div>
+            <div className="live-audio-values final-telemetry-grid" aria-label="Live audio telemetry" aria-live="polite">
+              <span><b>BEAT</b>{audioFeatures.beatPulse.toFixed(2)}</span>
+              <span><b>DOWNBEAT</b>{audioFeatures.downbeatPulse.toFixed(2)}</span>
+              <span><b>PHASE</b>{audioFeatures.beatPhase.toFixed(2)}</span>
+              <span><b>LOUDNESS</b>{audioFeatures.rms.toFixed(2)}</span>
+              <span><b>BRIGHTNESS</b>{audioFeatures.brightness.toFixed(2)}</span>
+              <span><b>ONSET</b>{audioFeatures.onsetStrength.toFixed(2)}</span>
+            </div>
+          </div>
+
+          <div className="final-scrubber-row">
+            <button
+              className="final-circle-play track-play"
+              type="button"
+              onClick={toggleAudio}
+              disabled={loadingTrack || analyzing || !audioFileRef.current}
+              aria-label={loadingTrack ? 'Loading track' : analyzing ? 'Analyzing audio' : audioPlaying ? 'Pause' : 'Play'}
+            >
+              {audioPlaying ? <Pause size={15} strokeWidth={2} /> : <Play size={15} strokeWidth={2} />}
+            </button>
+
+            <div
+              className="final-waveform-track"
+              role="slider"
+              tabIndex={0}
+              aria-label="Audio timeline"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(totalSeconds)}
+              aria-valuenow={Math.round(elapsedSeconds)}
+              onPointerDown={(event) => seekFromPointer(event.clientX, event.currentTarget)}
+              onKeyDown={(event) => {
+                const track = audioTrackRef.current;
+                if (!track || totalSeconds <= 0) return;
+                if (event.key === 'ArrowRight') track.seek(elapsedSeconds + 5);
+                if (event.key === 'ArrowLeft') track.seek(elapsedSeconds - 5);
+              }}
+            >
+              <div className="final-waveform-bars" aria-hidden="true">
+                {waveformBars.map((heightRatio, idx) => {
+                  const pos = idx / waveformBars.length;
+                  return (
+                    <span
+                      key={idx}
+                      className={pos <= scrubProgress ? 'is-played' : undefined}
+                      style={{ height: `${Math.round(heightRatio * 100)}%` }}
+                    />
+                  );
+                })}
+              </div>
+              <div className="final-playhead" style={{ left: `${(scrubProgress * 100).toFixed(3)}%` }} aria-hidden="true" />
+            </div>
+
+            <span className="final-clock">
+              {formatClock(elapsedSeconds)} / {formatClock(totalSeconds)}
+            </span>
+          </div>
+        </section>
+
+        {debugOpen && (
+          <aside className="final-debug-drawer" aria-label="Debug controls">
+            <div className="final-debug-header">
+              <span>DEBUG (D)</span>
+              <button type="button" onClick={togglePause}>
+                {paused ? 'RESUME VISUAL' : 'PAUSE VISUAL'}
+              </button>
+            </div>
+            <div className="final-debug-tuning">
+              <label>Skin flow &amp; swell <output>{settings.flowStrength.toFixed(2)}</output>
+                <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
+              </label>
+              <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+              </label>
+            </div>
+            <div className="canvas-mode-select">
+              <span className="canvas-mode-label">VISUAL MODE</span>
+              <div className="mode-switch" role="group" aria-label="Artwork mode">
+                <button type="button" aria-pressed={true} onClick={() => { setPaused(false); setMode('final'); }}>FINAL</button>
+                <button type="button" aria-pressed={false} onClick={() => { setPaused(false); setMode('monument'); }}>MONUMENT</button>
+                <button type="button" aria-pressed={false} onClick={() => { setPaused(false); setMode('optics'); }}>OPTICS</button>
+                <button type="button" aria-pressed={false} onClick={() => { setPaused(false); setMode('horizon'); }}>HORIZON</button>
+                <button type="button" aria-pressed={false} onClick={() => { setPaused(false); setMode('loom'); }}>LOOM</button>
+                <button type="button" aria-pressed={false} onClick={() => { setPaused(false); setMode('flow04'); }}>FLOW 04</button>
+                <button type="button" aria-pressed={false} onClick={() => { setPaused(false); setMode('flow'); }}>FLOW STUDY</button>
+                <button type="button" aria-pressed={false} onClick={() => { setPaused(false); setMode('physical'); }}>RESONANCE</button>
+              </div>
+            </div>
+          </aside>
+        )}
+      </main>
+    ) : page === 'artwork' ? <main className="page-shell">
       <header className="landing-nav canvas-nav">
         <button className="landing-brand" type="button" onClick={() => showLanding('top')}>RESONANCE</button>
         <nav aria-label="Main navigation">
@@ -815,16 +1038,6 @@ export default function App() {
               <button type="button" aria-pressed={mode === 'flow'} onClick={() => { setPaused(false); setMode('flow'); }}>FLOW STUDY</button>
               <button type="button" aria-pressed={mode === 'physical'} onClick={() => { setPaused(false); setMode('physical'); }}>RESONANCE</button>
             </div>
-            {mode === 'final' && (
-              <div className="backdrop-select">
-                <span className="canvas-mode-label">BACKDROP</span>
-                <div className="backdrop-switch" role="group" aria-label="Backdrop preset">
-                  <button type="button" aria-pressed={finalBackdrop === 'void'} onClick={() => setFinalBackdrop('void')}>A · VOID</button>
-                  <button type="button" aria-pressed={finalBackdrop === 'paper'} onClick={() => setFinalBackdrop('paper')}>C · PAPER</button>
-                  <button type="button" aria-pressed={finalBackdrop === 'plate'} onClick={() => setFinalBackdrop('plate')}>D · STAGE</button>
-                </div>
-              </div>
-            )}
           </div>
         </div>
       </section>
@@ -837,7 +1050,24 @@ export default function App() {
         </div>
       </footer>
     </main> : <LandingPage onEnter={enterArtwork} onOpenArtwork={openCanvas} />}
-      <audio ref={audioElementRef} onEnded={() => setAudioPlaying(false)} />
+      <audio
+        ref={audioElementRef}
+        onLoadedMetadata={(event) => {
+          const el = event.currentTarget;
+          setPlaybackClock({
+            current: el.currentTime || 0,
+            duration: Number.isFinite(el.duration) ? el.duration : 0,
+          });
+        }}
+        onTimeUpdate={(event) => {
+          const el = event.currentTarget;
+          setPlaybackClock({
+            current: el.currentTime || 0,
+            duration: Number.isFinite(el.duration) ? el.duration : 0,
+          });
+        }}
+        onEnded={() => setAudioPlaying(false)}
+      />
       {audioError && <p className="audio-error" role="status">{audioError}</p>}
     </>
   );

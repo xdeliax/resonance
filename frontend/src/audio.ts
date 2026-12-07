@@ -100,6 +100,22 @@ export class LocalAudioTrack {
     this.analysisWasPlaying = false;
   }
 
+  seek(timeSeconds: number) {
+    const duration = Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
+    const target = Math.max(0, duration > 0 ? Math.min(duration, timeSeconds) : timeSeconds);
+    this.audio.currentTime = target;
+    if (this.analysis) {
+      this.lastAnalysisTime = target;
+      this.beatCursor = lowerBound(this.analysis.beats, target);
+      this.downbeatCursor = lowerBound(this.analysis.downbeats, target);
+      this.beatPulse = 0;
+      this.downbeatPulse = 0;
+    }
+    this.publish(true);
+  }
+
+  get currentTime() { return this.audio.currentTime || 0; }
+  get duration() { return Number.isFinite(this.audio.duration) ? this.audio.duration : 0; }
   get isPlaying() { return !this.audio.paused; }
 
   setAnalysis(analysis: AudioAnalysis | null) {
