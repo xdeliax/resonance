@@ -50,9 +50,9 @@ export const DEFAULT_PLATE_MOTION_TUNABLES: PlateMotionTunables = {
 };
 
 const MESH_SEGMENTS = 128;
-const BAKE_RES = 512;
+const BAKE_RES = 768;
 const GRAIN_GRID_RES = 64;
-const GRAIN_COUNT = 6000;
+const GRAIN_COUNT = 5500;
 const MAX_PIXEL_RATIO = 1.25;
 const LENS_RADIUS = 0.19;
 const HISTORY_LEN = 160;
@@ -104,11 +104,12 @@ const backdropFragment = /* glsl */ `
 
     vec3 col = uOuterBg + normTint * (innerGlow + midWash) * contrastGuard;
 
-    // Subtle soft atmospheric shadow right below the hovering creature.
-    float shadowScale = 1.0 - (uBreathScale - 1.0) * 2.5;
-    vec2 sPos = vec2(d.x / (0.28 * shadowScale), (d.y + 0.24) / 0.09);
-    float contactShadow = exp(-dot(sPos, sPos) * 2.4);
-    col *= (1.0 - contactShadow * 0.45);
+    // Studio contact ambient occlusion + directional key-light offset shadow grounding the creature in the void.
+    float shadowScale = 1.0 - (uBreathScale - 1.0) * 2.2;
+    vec2 sDir = vec2((d.x - 0.045) / (0.28 * shadowScale), (d.y + 0.17) / 0.18);
+    vec2 sContact = vec2(d.x / (0.26 * shadowScale), (d.y + 0.22) / 0.095);
+    float dropShadow = exp(-dot(sDir, sDir) * 2.2) * 0.36 + exp(-dot(sContact, sContact) * 3.0) * 0.32;
+    col *= (1.0 - clamp(dropShadow, 0.0, 0.58));
 
     // Full-frame film grain pass over the dark room backdrop.
     col += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.016;
@@ -179,28 +180,63 @@ const skeletonGlsl = /* glsl */ `
     return s;
   }
 
+  vec3 chladniGrad(float n, float m, vec2 uv, float symB) {
+    float pi = 3.14159265;
+    float np = n * pi;
+    float mp = m * pi;
+    float cnx = cos(np * uv.x);
+    float snx = sin(np * uv.x);
+    float cmx = cos(mp * uv.x);
+    float smx = sin(mp * uv.x);
+    float cny = cos(np * uv.y);
+    float sny = sin(np * uv.y);
+    float cmy = cos(mp * uv.y);
+    float smy = sin(mp * uv.y);
+    return vec3(
+      cnx * cmy - symB * cmx * cny,
+      -np * snx * cmy + symB * mp * smx * cny,
+      -mp * cnx * smy + symB * np * cmx * sny
+    );
+  }
+
+  vec3 evalChladniSumWithGrad(vec2 uv, float amps[12], float symB) {
+    vec3 s = vec3(0.0);
+    s += amps[0]  * chladniGrad(${CHROMA_MODES[0][0]}.0,  ${CHROMA_MODES[0][1]}.0,  uv, symB);
+    s += amps[1]  * chladniGrad(${CHROMA_MODES[1][0]}.0,  ${CHROMA_MODES[1][1]}.0,  uv, symB);
+    s += amps[2]  * chladniGrad(${CHROMA_MODES[2][0]}.0,  ${CHROMA_MODES[2][1]}.0,  uv, symB);
+    s += amps[3]  * chladniGrad(${CHROMA_MODES[3][0]}.0,  ${CHROMA_MODES[3][1]}.0,  uv, symB);
+    s += amps[4]  * chladniGrad(${CHROMA_MODES[4][0]}.0,  ${CHROMA_MODES[4][1]}.0,  uv, symB);
+    s += amps[5]  * chladniGrad(${CHROMA_MODES[5][0]}.0,  ${CHROMA_MODES[5][1]}.0,  uv, symB);
+    s += amps[6]  * chladniGrad(${CHROMA_MODES[6][0]}.0,  ${CHROMA_MODES[6][1]}.0,  uv, symB);
+    s += amps[7]  * chladniGrad(${CHROMA_MODES[7][0]}.0,  ${CHROMA_MODES[7][1]}.0,  uv, symB);
+    s += amps[8]  * chladniGrad(${CHROMA_MODES[8][0]}.0,  ${CHROMA_MODES[8][1]}.0,  uv, symB);
+    s += amps[9]  * chladniGrad(${CHROMA_MODES[9][0]}.0,  ${CHROMA_MODES[9][1]}.0,  uv, symB);
+    s += amps[10] * chladniGrad(${CHROMA_MODES[10][0]}.0, ${CHROMA_MODES[10][1]}.0, uv, symB);
+    s += amps[11] * chladniGrad(${CHROMA_MODES[11][0]}.0, ${CHROMA_MODES[11][1]}.0, uv, symB);
+    return s;
+  }
+
   vec2 warpSkeletonUv(vec2 uv, float flowT, float warpAmount) {
     float wx = fbm(uv * 2.5 + vec2(flowT * 0.22, -flowT * 0.16)) - 0.5;
     float wy = fbm(uv * 2.5 + vec2(-flowT * 0.17 + 5.3, flowT * 0.20 + 2.1)) - 0.5;
     return clamp(uv + vec2(wx, wy) * (0.065 * warpAmount), 0.0, 1.0);
   }
 
-  // Blends smoothly from clean circular flat plate (I=0) to organic waisted organism silhouette (I=1).
-  float evalBodyMask(vec2 uv, float inflation) {
+  // Smooth contour distance field: < 0.80 inside, >= 0.80 outside (allows tight per-pixel AA & curved 3D edge bevel).
+  float evalBodyContourDist(vec2 uv, float inflation) {
     float easeI = inflation * inflation * (3.0 - 2.0 * inflation);
     vec2 p = uv * 2.0 - 1.0;
-    float plateMask = 1.0 - smoothstep(0.76, 0.85, length(p));
+    float plateDist = length(p);
 
     float waist = 1.0 + 0.22 * sin(p.y * 2.6 + 0.55) - 0.14 * p.y;
     vec2 q = vec2(p.x / waist + 0.09 * sin(p.y * 1.9 - 0.4), p.y * 0.92 - 0.06 * p.x);
-    float edgeWarp = (fbm(uv * 2.9 + vec2(1.7, -0.9)) - 0.5) * 0.28;
-    float d = length(q) + edgeWarp;
-    float creatureMask = 1.0 - smoothstep(0.66, 0.88, d);
-    return mix(plateMask, creatureMask, easeI);
+    float edgeWarp = (fbm(uv * 2.9 + vec2(1.7, -0.9)) - 0.5) * 0.24;
+    float creatureDist = length(q) + edgeWarp;
+    return mix(plateDist, creatureDist, easeI);
   }
 `;
 
-/** 512x512 single-pass Chladni bake pass: R=warpedField, G=gradX, B=gradY, A=bodyMask */
+/** 768x768 single-pass analytical Chladni bake: R=warpedField, G=gradX, B=gradY, A=contourDist */
 const bakeVertex = /* glsl */ `
   varying vec2 vUv;
   void main() {
@@ -223,22 +259,13 @@ const bakeFragment = /* glsl */ `
     float easeI = uInflation * uInflation * (3.0 - 2.0 * uInflation);
     float warpAmount = smoothstep(0.04, 0.85, easeI);
 
-    // Step 3: rotate coordinates BEFORE domain warp and Chladni sum.
+    // Step 3: rotate coordinates BEFORE domain warp and Chladni sum (1-pass analytical gradient).
     vec2 rotUv = rotateUv(vUv, uPatternAngle);
     vec2 warpedUv = warpSkeletonUv(rotUv, uFlowTime, warpAmount);
-    float fieldRaw = evalChladniSum(warpedUv, uAmps, uSymmetryB);
-
-    float eps = 0.004;
-    vec2 rotXPlus = warpSkeletonUv(rotateUv(vUv + vec2(eps, 0.0), uPatternAngle), uFlowTime, warpAmount);
-    vec2 rotXMinus = warpSkeletonUv(rotateUv(vUv - vec2(eps, 0.0), uPatternAngle), uFlowTime, warpAmount);
-    vec2 rotYPlus = warpSkeletonUv(rotateUv(vUv + vec2(0.0, eps), uPatternAngle), uFlowTime, warpAmount);
-    vec2 rotYMinus = warpSkeletonUv(rotateUv(vUv - vec2(0.0, eps), uPatternAngle), uFlowTime, warpAmount);
-
-    float fx = evalChladniSum(rotXPlus, uAmps, uSymmetryB) - evalChladniSum(rotXMinus, uAmps, uSymmetryB);
-    float fy = evalChladniSum(rotYPlus, uAmps, uSymmetryB) - evalChladniSum(rotYMinus, uAmps, uSymmetryB);
-    vec2 grad = vec2(fx, fy) / (2.0 * eps);
-    float mask = evalBodyMask(vUv, uInflation);
-    gl_FragColor = vec4(fieldRaw, grad.x, grad.y, mask);
+    vec3 fg = evalChladniSumWithGrad(warpedUv, uAmps, uSymmetryB);
+    vec2 grad = rotateDir(fg.yz, -uPatternAngle);
+    float contourDist = evalBodyContourDist(vUv, uInflation);
+    gl_FragColor = vec4(fg.x, grad.x, grad.y, contourDist);
   }
 `;
 
@@ -255,7 +282,9 @@ const bodyPosGlsl = /* glsl */ `
   ) {
     vec2 p = uv * 2.0 - 1.0;
     vec4 tex = texture2D(fieldTex, uv);
-    float mask = tex.a;
+    float edgeDist = tex.a;
+    // Gentle mesh falloff prevents triangle stair-stepping along the crisp per-pixel edge bevel.
+    float mask = 1.0 - smoothstep(0.60, 0.86, edgeDist);
     float field = tex.r * mask;
 
     float easeI = inflation * inflation * (3.0 - 2.0 * inflation);
@@ -299,7 +328,8 @@ const bodyVertex = /* glsl */ `
 
   void main() {
     vUv = uv;
-    vBodyMask = texture2D(uFieldTex, uv).a;
+    float edgeDist = texture2D(uFieldTex, uv).a;
+    vBodyMask = 1.0 - smoothstep(0.73, 0.82, edgeDist);
 
     vec3 pos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
     float eps = 0.014;
@@ -417,26 +447,40 @@ const bodyFragment = /* glsl */ `
     float lensDist = length(vec2((screenUv.x - uLensPos.x) * aspect, screenUv.y - uLensPos.y));
     float inLens = (1.0 - smoothstep(${(LENS_RADIUS - 0.008).toFixed(4)}, ${LENS_RADIUS.toFixed(4)}, lensDist)) * uLensActive;
 
-    if (vBodyMask < 0.03 && inLens < 0.02) discard;
-
     float easeI = uInflation * uInflation * (3.0 - 2.0 * uInflation);
 
     vec4 baked = texture2D(uFieldTex, vUv);
     float fieldRaw = baked.r;
     vec2 fieldGrad = baked.gb;
+    float edgeDist = baked.a;
+    float ew = max(fwidth(edgeDist), 0.0028);
+    float edgeFeather = mix(0.014, 0.030, easeI);
+    float crispAlpha = 1.0 - smoothstep(0.80 - ew * 1.4, 0.80 + edgeFeather + ew * 1.8, edgeDist);
+    float bodyMask = 1.0 - smoothstep(0.74, 0.815, edgeDist);
+
+    if (crispAlpha < 0.015 && inLens < 0.02) discard;
+
     float gradMag = length(fieldGrad);
     vec2 gradDir = gradMag > 0.001 ? fieldGrad / gradMag : vec2(0.0, 1.0);
 
-    float field = fieldRaw * vBodyMask;
+    float field = fieldRaw * bodyMask;
     float sd = abs(fieldRaw) / max(gradMag, 0.22);
 
-    float crease = 1.0 - smoothstep(0.0, 0.022, sd);
-    vec3 N = normalize(vNormal + vec3(gradDir * (fieldRaw >= 0.0 ? 1.0 : -1.0), 0.0) * crease * (0.24 + 0.14 * easeI));
+    // Sculpted 3D normal: deformed mesh + smooth lobe relief + crisp crease bevel + tight perimeter lip curvature.
+    float crease = 1.0 - smoothstep(0.0, 0.020, sd);
+    vec2 rimDir = normalize(vUv * 2.0 - 1.0 + vec2(1e-4));
+    float rimBevel = smoothstep(0.64, 0.805, edgeDist);
+    vec3 N = normalize(
+      vNormal
+      + vec3(gradDir * (fieldRaw >= 0.0 ? 1.0 : -1.0), 0.0) * crease * (0.28 + 0.16 * easeI)
+      + vec3(gradDir * (fieldRaw * 0.09 * easeI), 0.0)
+      + vec3(rimDir * (rimBevel * (0.48 + 0.36 * easeI)), 0.0)
+    );
     vec3 V = normalize(cameraPosition - vWorldPos);
 
     vec3 keyLight = normalize(vec3(0.54, 0.68, 0.82));
     float diff = clamp(dot(N, keyLight), 0.0, 1.0);
-    float fresnel = pow(max(0.0001, 1.0 - abs(dot(N, V))), 2.6);
+    float fresnel = pow(max(0.0001, 1.0 - abs(dot(N, V))), 3.4);
 
     // Step 3: rotate ink coordinates & gradient by uPatternAngle so ink rotates cleanly with the skeleton.
     vec2 inkUv = rotateUv(vUv, uPatternAngle);
@@ -451,28 +495,30 @@ const bodyFragment = /* glsl */ `
       : (uTransitionProgress <= 0.001 ? 0.0 : (1.0 - smoothstep(waveFront - 0.015, waveFront + 0.012, sd + frontJitter)));
     vec3 skin = mix(prevSkin, nextSkin, transitionMask);
 
-    skin *= (1.0 - crease * (0.22 + 0.12 * easeI));
+    skin *= (1.0 - crease * (0.24 + 0.14 * easeI));
 
     // At I=0, show crisp structural Chladni lines uniformly across the plate; as I rises, localize with organic mask.
     float orgRegion = smoothstep(0.53, 0.68, fbm(inkUv * 1.85 + vec2(uTime * 0.03 * easeI, -uTime * 0.025 * easeI)));
     float regionMask = mix(1.0, orgRegion, easeI);
     float lineWidth = mix(0.0032, mix(0.0018, 0.0052, clamp(uEnergy, 0.0, 1.0)), easeI);
-    float fw = max(fwidth(sd), 0.0011);
-    float line = (1.0 - smoothstep(lineWidth, lineWidth + fw * 1.5, sd)) * regionMask * vBodyMask;
+    float fw = max(fwidth(sd), 0.0009);
+    float line = (1.0 - smoothstep(lineWidth, lineWidth + fw * 1.4, sd)) * regionMask * bodyMask;
     vec3 ridgePaletteTint = mix(uNextPalette[1], uNextPalette[3], 0.52);
     vec3 lineCol = mix(uNextPalette[0] * 0.48, ridgePaletteTint, 0.34 + 0.38 * uBrightness);
     vec3 plateLineCol = mix(ridgePaletteTint, vec3(0.92, 0.90, 0.84), 0.52);
     skin = mix(skin, mix(plateLineCol, lineCol, easeI), line * mix(0.86, 0.36 + 0.36 * uEnergy, easeI));
 
-    float tooth = noise(inkUv * (220.0 + uBrightness * 260.0));
-    float sharpSpec = pow(max(0.0001, diff), 3.4 + uBrightness * 14.0);
-    // Keep plate reading bright & crisp top-down at I=0; smoothly shift into sculptural lighting as I rises.
-    float lightCurve = mix(0.86 + 0.14 * diff, 0.28 + 0.72 * pow(max(0.0001, diff), 1.25), easeI);
-    skin *= lightCurve * (0.94 + (tooth - 0.5) * (0.08 + 0.16 * uBrightness));
-    skin += uNextPalette[3] * sharpSpec * (0.04 + 0.10 * uBrightness) * easeI;
+    float tooth = noise(inkUv * (240.0 + uBrightness * 260.0));
+    float sharpSpec = pow(max(0.0001, diff), 4.2 + uBrightness * 14.0);
+    // Keep plate reading bright & crisp top-down at I=0; smoothly shift into rich sculpted shading + deep rim shadow as I rises.
+    float rimAmbientOcc = 1.0 - rimBevel * (1.0 - diff) * (0.28 + 0.32 * easeI);
+    float lightCurve = mix(0.86 + 0.14 * diff, 0.24 + 0.76 * pow(max(0.0001, diff), 1.22), easeI);
+    skin *= lightCurve * rimAmbientOcc * (0.95 + (tooth - 0.5) * (0.06 + 0.12 * uBrightness));
+    skin += uNextPalette[3] * sharpSpec * (0.05 + 0.12 * uBrightness) * easeI;
 
-    vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.50);
-    skin += rimTint * fresnel * (0.22 + 0.18 * uEnergy) * easeI;
+    // Tight studio rim highlight on key-lit edge (avoid grey haze on shadowed underside).
+    vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.58);
+    skin += rimTint * fresnel * (0.14 + 0.86 * diff) * (0.20 + 0.18 * uEnergy) * easeI;
 
     float amp = abs(field);
     skin = applyAmplitudeContourBands(skin, amp, uKeyHue, uLoudnessScale * (0.25 + 0.75 * easeI), uBandDensity, uRainbowFlash, fresnel);
@@ -512,7 +558,7 @@ const bodyFragment = /* glsl */ `
 
     finalCol += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.015;
 
-    float alpha = max(vBodyMask, inLens * 0.96);
+    float alpha = max(crispAlpha, inLens * 0.96);
     gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -544,7 +590,9 @@ const grainVertex = /* glsl */ `
     vec2 uv = position.xy;
     float burstLift = clamp(position.z, 0.0, 1.5);
     vec4 tex = texture2D(uFieldTex, uv);
-    float field = tex.r * tex.a;
+    float edgeDist = tex.a;
+    float bodyMask = 1.0 - smoothstep(0.74, 0.815, edgeDist);
+    float field = tex.r * bodyMask;
 
     float easeI = uInflation * uInflation * (3.0 - 2.0 * uInflation);
     float sandSettled = 1.0 - smoothstep(0.05, 0.32, uInflation);
@@ -554,24 +602,25 @@ const grainVertex = /* glsl */ `
     vec2 bq = vec2(bp.x / waist + 0.09 * sin(bp.y * 1.9 - 0.4), bp.y * 0.92 - 0.06 * bp.x);
     float bodyDist = mix(length(bp), length(bq), easeI);
 
-    float haloAlpha = 1.0 - smoothstep(0.68, 0.98, bodyDist);
-    float mask = clamp(max(tex.a, haloAlpha * (0.45 + 0.45 * burstLift) * easeI), 0.0, 1.0) * haloAlpha;
+    // Keep spores tightly embracing the crisp silhouette instead of spraying messy clouds far outside.
+    float haloAlpha = 1.0 - smoothstep(0.75, 0.87, edgeDist);
+    float mask = clamp(max(bodyMask, haloAlpha * (0.35 + 0.45 * burstLift) * easeI), 0.0, 1.0) * haloAlpha;
 
     vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
-    bodyPos.z += 0.015 + burstLift * 0.28 * (0.15 + 0.85 * easeI);
-    bodyPos.xy += bq * (burstLift * 0.06 * easeI);
+    bodyPos.z += 0.014 + burstLift * 0.22 * (0.15 + 0.85 * easeI);
+    bodyPos.xy += bq * (burstLift * 0.032 * easeI);
 
     vec4 mvPos = modelViewMatrix * vec4(bodyPos, 1.0);
     // When I < 0.3, emphasize specks settled tightly onto the nodal sand lines (nearNode sharpens).
-    float nearNode = 1.0 - smoothstep(0.015, mix(0.34, 0.14, sandSettled), abs(field));
-    float liftGlow = clamp(burstLift * 1.15, 0.0, 0.52);
-    float baseVisibility = mix(0.24 + 0.54 * nearNode + 0.20 * uEnergy + liftGlow, 0.08 + 0.85 * nearNode, sandSettled * 0.72);
-    vAlpha = mask * clamp(baseVisibility * (0.50 + 0.45 * uBrightness + liftGlow * 0.40 + sandSettled * 0.25), 0.10, 0.95);
+    float nearNode = 1.0 - smoothstep(0.012, mix(0.30, 0.14, sandSettled), abs(field));
+    float liftGlow = clamp(burstLift * 1.15, 0.0, 0.48);
+    float baseVisibility = mix(0.20 + 0.54 * nearNode + 0.18 * uEnergy + liftGlow, 0.08 + 0.85 * nearNode, sandSettled * 0.72);
+    vAlpha = mask * clamp(baseVisibility * (0.48 + 0.42 * uBrightness + liftGlow * 0.38 + sandSettled * 0.25), 0.08, 0.86);
     vPigment = aPigment;
     vSeed = aSeed.x;
 
     gl_Position = projectionMatrix * mvPos;
-    gl_PointSize = clamp((0.95 + aSeed.z * 1.35 + burstLift * 1.10 * easeI) * (uPixels / 820.0) * (4.4 / max(2.2, -mvPos.z)), 0.85, 3.8);
+    gl_PointSize = clamp((0.82 + aSeed.z * 1.15 + burstLift * 0.85 * easeI) * (uPixels / 820.0) * (4.4 / max(2.2, -mvPos.z)), 0.75, 3.0);
   }
 `;
 
