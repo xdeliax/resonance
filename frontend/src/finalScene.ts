@@ -10,8 +10,9 @@ import {
   evaluateChladniGradient,
   harmonicComplexity,
 } from './finalSkeleton';
+import { FinalColorEngine } from './finalColorEngine';
 import { chooseMaterialPalette, type MaterialPalette } from './materialPalette';
-import { sectionAt, signatureFromAnalysis, type SongSignature } from './songSignature';
+import { signatureFromAnalysis, type SongSignature } from './songSignature';
 
 type AudioSource = { sample: () => AudioFeatures; readonly isPlaying?: boolean };
 
@@ -38,7 +39,7 @@ const backdropVertex = /* glsl */ `
 `;
 
 const backdropFragment = /* glsl */ `
-  uniform vec3 uNextPalette[5];
+  uniform vec3 uRoomColor;
   uniform vec3 uOuterBg;
   uniform float uAspect;
   uniform float uBreathScale;
@@ -57,28 +58,24 @@ const backdropFragment = /* glsl */ `
     vec2 d = (vUv - center) * vec2(uAspect, 1.0);
     float dist = length(d);
 
-    // Song-tinted room glow: brightest right behind the creature, fading smoothly into outer #04070b corners.
-    vec3 roomTint = mix(uNextPalette[1], uNextPalette[4], 0.22);
-    float lum = max(0.08, dot(roomTint, vec3(0.299, 0.587, 0.114)));
-    vec3 normTint = roomTint / lum;
-
-    float innerGlow = exp(-dist * dist * 4.2) * (0.16 + 0.14 * uEnergy);
-    float midWash = exp(-dist * dist * 1.15) * (0.10 + 0.08 * uEnergy);
+    // Subdued velvet theater wash (~20-35% darker/softer so creature remains hero and edges never read as cutouts).
+    float innerGlow = exp(-dist * dist * 3.8) * (0.68 + 0.38 * uEnergy);
+    float midWash = exp(-dist * dist * 1.10) * (0.36 + 0.22 * uEnergy);
 
     // Protect lower-left text cluster contrast so white NOW PLAYING + title remain crisp on every song.
     float llMask = smoothstep(0.10, 0.95, clamp(1.0 - vUv.x * 1.25, 0.0, 1.0) * clamp(1.0 - vUv.y * 1.35, 0.0, 1.0));
-    float contrastGuard = 1.0 - llMask * 0.58;
+    float contrastGuard = 1.0 - llMask * 0.62;
 
-    vec3 col = uOuterBg + normTint * (innerGlow + midWash) * contrastGuard;
+    vec3 col = uOuterBg + uRoomColor * (innerGlow + midWash) * contrastGuard;
 
     // Subtle soft atmospheric shadow right below the hovering creature.
     float shadowScale = 1.0 - (uBreathScale - 1.0) * 2.5;
     vec2 sPos = vec2(d.x / (0.28 * shadowScale), (d.y + 0.24) / 0.09);
     float contactShadow = exp(-dot(sPos, sPos) * 2.4);
-    col *= (1.0 - contactShadow * 0.45);
+    col *= (1.0 - contactShadow * 0.48);
 
     // Full-frame film grain pass over the dark room backdrop.
-    col += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.016;
+    col += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.015;
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -255,6 +252,7 @@ const bodyFragment = /* glsl */ `
   uniform float uLoudnessScale;
   uniform float uBandDensity;
   uniform float uKeyHue;
+  uniform float uRainbowFlash;
   uniform vec2 uLensPos;
   uniform float uLensActive;
   uniform vec2 uResolution;
@@ -272,9 +270,17 @@ const bodyFragment = /* glsl */ `
     return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
   }
 
-  // Amplitude-driven thin-film contour bands constrained to ~120 deg hue slice around key hue.
-  // Preserves ink saturation underneath (zero milky veil) and steps sharply outward from ridges.
-  vec3 applyAmplitudeContourBands(vec3 skin, float amp, float keyHue, float loudnessScale, float bandDensity, float fresnel) {
+  // Amplitude-driven thin-film contour bands: constrained to ~120 deg hue slice around key hue by default,
+  // opening briefly to full-spectrum prism rainbow on rare strong onsets & peaks (uRainbowFlash).
+  vec3 applyAmplitudeContourBands(
+    vec3 skin,
+    float amp,
+    float keyHue,
+    float loudnessScale,
+    float bandDensity,
+    float rainbowFlash,
+    float fresnel
+  ) {
     float thickness = 0.10 + amp * loudnessScale;
     float phase = thickness * bandDensity;
     vec3 rawCos = 0.5 + 0.5 * cos(6.2831853 * (phase + vec3(0.0, 0.33, 0.67)));
@@ -283,16 +289,22 @@ const bodyFragment = /* glsl */ `
     float ringWave = dot(rawCos, vec3(0.32, 0.48, 0.20));
     float band = smoothstep(0.54, 0.86, ringWave);
 
-    // Strictly clamp hue sweep to keyHue +/- 60 deg with rich saturation (zero pale white wash).
+    // Palette-limited ~120 deg sweep normally; brief full-spectrum prism sweep on rare peak flashes.
     float hueOffset = sin(6.2831853 * (phase + 0.10)) * (60.0 / 360.0);
     float limitedHue = fract(keyHue + hueOffset);
-    float sat = clamp(0.48 + loudnessScale * 0.34, 0.40, 0.94);
-    vec3 hueBand = hsv2rgb(vec3(limitedHue, sat, 0.90));
+    float fullHue = fract(keyHue + phase * 1.15);
+    float finalHue = mix(limitedHue, fullHue, clamp(rainbowFlash, 0.0, 1.0));
+    float sat = clamp(0.48 + loudnessScale * 0.34 + rainbowFlash * 0.20, 0.40, 0.96);
+    vec3 hueBand = mix(hsv2rgb(vec3(limitedHue, sat, 0.90)), rawCos * 0.95, clamp(rainbowFlash * 0.85, 0.0, 0.85));
+    // Keep hue coherence while letting rare peaks sparkle full prism.
+    if (rainbowFlash < 0.01) {
+      hueBand = hsv2rgb(vec3(finalHue, sat, 0.90));
+    }
 
     // Quiet moments: nearly zero film; loud moments / hits: sharp contour bands radiating out of ridges.
     float ampGate = smoothstep(0.055, 0.22, amp);
-    float loudGate = smoothstep(0.26, 1.05, loudnessScale);
-    float bandStrength = ampGate * loudGate * (0.38 + 0.62 * fresnel);
+    float loudGate = smoothstep(0.24, 1.05, loudnessScale + rainbowFlash * 0.45);
+    float bandStrength = ampGate * loudGate * (0.38 + 0.62 * fresnel) * (1.0 + rainbowFlash * 0.35);
 
     // Subtle dark trough between bands protects ink saturation; bright crest steps cleanly onto lobe.
     vec3 sculpted = skin * (1.0 - (1.0 - band) * bandStrength * 0.18);
@@ -383,7 +395,7 @@ const bodyFragment = /* glsl */ `
 
     // Sharp amplitude-driven contour bands stepping outward from ridges.
     float amp = abs(field);
-    skin = applyAmplitudeContourBands(skin, amp, uKeyHue, uLoudnessScale, uBandDensity, fresnel);
+    skin = applyAmplitudeContourBands(skin, amp, uKeyHue, uLoudnessScale, uBandDensity, uRainbowFlash, fresnel);
 
     // Filmic soft-shoulder cap prevents loud/bright moments from blowing out into milky eggshell.
     float maxCh = max(skin.r, max(skin.g, skin.b));
@@ -498,32 +510,6 @@ const grainFragment = /* glsl */ `
   }
 `;
 
-/** Build a restrained 5-slot palette [darkBase, primary, secondary, light, accent] from the cover. */
-function makePaletteSlots(palette: MaterialPalette, rotation = 0): THREE.Color[] {
-  const darkBase = new THREE.Color(palette.ground).lerp(new THREE.Color('#090b0f'), 0.62);
-  const roles = [
-    new THREE.Color(palette.primary),
-    new THREE.Color(palette.secondary),
-    new THREE.Color(palette.shadow),
-  ];
-  const r = ((rotation % 3) + 3) % 3;
-  const p0 = roles[r];
-  const p1 = roles[(r + 1) % 3];
-  const light = new THREE.Color(palette.light);
-  const accent = new THREE.Color(palette.accent);
-  return [darkBase, p0, p1, light, accent];
-}
-
-function extractKeyHue(palette: MaterialPalette): number {
-  const hsl = { h: 0, s: 0, l: 0 };
-  new THREE.Color(palette.primary).getHSL(hsl);
-  if (hsl.s >= 0.12) return hsl.h;
-  new THREE.Color(palette.accent).getHSL(hsl);
-  if (hsl.s >= 0.12) return hsl.h;
-  new THREE.Color(palette.secondary).getHSL(hsl);
-  return hsl.h;
-}
-
 /**
  * Mode: FINAL — One Fused Living Organism.
  * Monument sculptural 3D body & breathing spring + 12-note Chladni skeleton
@@ -561,10 +547,8 @@ export class FinalArtwork {
 
   private tracker = new ChromaSpringTracker();
   private palette: MaterialPalette;
-  private prevPaletteSlots: THREE.Color[];
-  private nextPaletteSlots: THREE.Color[];
-  private paletteRotation = 0;
-  private transitionProgress = 1;
+  private colorEngine: FinalColorEngine;
+  private tempoEstimates: { timeSeconds: number; bpm: number }[] = [];
 
   private signature: SongSignature = signatureFromAnalysis(null);
   private audioSource?: AudioSource;
@@ -587,9 +571,7 @@ export class FinalArtwork {
   private brightness = 0.25;
   private iridescence = 0;
   private loudnessScale = 0.16;
-  private keyHue = 0.55;
   private grainScatter = 0;
-  private lastSectionStart = -1;
   private lastOnset = 0;
   private onsetCooldown = 0;
   private lastDownbeat = 0;
@@ -614,9 +596,7 @@ export class FinalArtwork {
   constructor(private host: HTMLElement, profile: CoverVisualProfile, settings: ArtworkSettings) {
     this.settings = { ...settings };
     this.palette = chooseMaterialPalette(profile);
-    this.keyHue = extractKeyHue(this.palette);
-    this.prevPaletteSlots = makePaletteSlots(this.palette, 0);
-    this.nextPaletteSlots = makePaletteSlots(this.palette, 0);
+    this.colorEngine = new FinalColorEngine(this.palette);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setClearColor(VOID_OUTER_HEX);
@@ -655,7 +635,7 @@ export class FinalArtwork {
       vertexShader: backdropVertex,
       fragmentShader: backdropFragment,
       uniforms: {
-        uNextPalette: { value: this.nextPaletteSlots },
+        uRoomColor: { value: this.colorEngine.roomColor.clone() },
         uOuterBg: { value: new THREE.Color(VOID_OUTER_HEX) },
         uAspect: { value: 1.6 },
         uBreathScale: { value: 1.0 },
@@ -684,9 +664,10 @@ export class FinalArtwork {
         uBrightness: { value: 0.25 },
         uLoudnessScale: { value: 0.16 },
         uBandDensity: { value: 2.4 },
-        uKeyHue: { value: this.keyHue },
-        uPrevPalette: { value: this.prevPaletteSlots },
-        uNextPalette: { value: this.nextPaletteSlots },
+        uKeyHue: { value: this.colorEngine.resolvedFilmHue },
+        uRainbowFlash: { value: 0 },
+        uPrevPalette: { value: this.colorEngine.prevInkSlots.map((c) => c.clone()) },
+        uNextPalette: { value: this.colorEngine.nextInkSlots.map((c) => c.clone()) },
         uTransitionProgress: { value: 1 },
         uLensPos: { value: this.lensPos },
         uLensActive: { value: 0 },
@@ -736,10 +717,10 @@ export class FinalArtwork {
         uEnergy: { value: 0 },
         uGrainColors: {
           value: [
-            this.nextPaletteSlots[3],
-            this.nextPaletteSlots[2],
-            this.nextPaletteSlots[1],
-            this.nextPaletteSlots[4],
+            this.colorEngine.nextInkSlots[3].clone(),
+            this.colorEngine.nextInkSlots[2].clone(),
+            this.colorEngine.nextInkSlots[1].clone(),
+            this.colorEngine.nextInkSlots[4].clone(),
           ],
         },
       },
@@ -833,15 +814,26 @@ export class FinalArtwork {
 
   setAnalysis(analysis: AudioAnalysis | null) {
     this.signature = signatureFromAnalysis(analysis);
-    this.lastSectionStart = -1;
-    this.paletteRotation = 0;
-    this.transitionProgress = 1;
+    this.tempoEstimates = analysis?.tempoEstimates ?? [];
+    this.colorEngine.reset(this.signature);
     this.grainGridDirty = true;
-    const resetSlots = makePaletteSlots(this.palette, 0);
+    const prevUniforms = this.bodyMaterial.uniforms.uPrevPalette.value as THREE.Color[];
+    const nextUniforms = this.bodyMaterial.uniforms.uNextPalette.value as THREE.Color[];
     for (let i = 0; i < 5; i += 1) {
-      this.prevPaletteSlots[i].copy(resetSlots[i]);
-      this.nextPaletteSlots[i].copy(resetSlots[i]);
+      prevUniforms[i].copy(this.colorEngine.prevInkSlots[i]);
+      nextUniforms[i].copy(this.colorEngine.nextInkSlots[i]);
     }
+    (this.backdropMaterial.uniforms.uRoomColor.value as THREE.Color).copy(this.colorEngine.roomColor);
+  }
+
+  private bpmAt(time: number): number {
+    if (!this.tempoEstimates.length) return 120;
+    let bpm = this.tempoEstimates[0].bpm;
+    for (let i = 0; i < this.tempoEstimates.length; i += 1) {
+      if (this.tempoEstimates[i].timeSeconds <= time) bpm = this.tempoEstimates[i].bpm;
+      else break;
+    }
+    return bpm;
   }
 
   setSettings(settings: ArtworkSettings) {
@@ -1179,32 +1171,24 @@ export class FinalArtwork {
         this.iridescence = Math.max(this.iridescence, hit);
         this.grainScatter = Math.max(this.grainScatter, hit * 0.5);
         this.pendingGrainBurst = Math.max(this.pendingGrainBurst, hit);
+        this.colorEngine.triggerFastHit(hit);
       }
     } else {
       this.lastOnset = 0;
     }
 
-    // 6. Section change -> outward palette bleed from nodal lines (never crossfading through grey).
-    if (playing && features) {
-      const section = sectionAt(this.signature, playbackTime);
-      if (section && section.start !== this.lastSectionStart) {
-        if (this.lastSectionStart >= 0) {
-          for (let i = 0; i < 5; i += 1) {
-            this.prevPaletteSlots[i].copy(this.nextPaletteSlots[i]);
-          }
-          this.paletteRotation = (this.paletteRotation + 1) % 3;
-          const nextSlots = makePaletteSlots(this.palette, this.paletteRotation);
-          for (let i = 0; i < 5; i += 1) {
-            this.nextPaletteSlots[i].copy(nextSlots[i]);
-          }
-          this.transitionProgress = 0;
-        }
-        this.lastSectionStart = section.start;
-      }
-    }
-    if (this.transitionProgress < 1) {
-      this.transitionProgress = Math.min(1, this.transitionProgress + dt / 1.35);
-    }
+    // 6. 3-Layer Color System: SLOW continuous tonal drift + MEDIUM motif-clustered sections + FAST hits.
+    const bpm = this.bpmAt(playbackTime);
+    const beatDuration = bpm > 30 ? 60 / bpm : 0.5;
+    this.colorEngine.update(
+      dt,
+      playing && influence > 0.001,
+      this.signature,
+      playbackTime,
+      this.energy,
+      this.brightness,
+      beatDuration,
+    );
 
     this.flowTime += dt * (0.16 + this.energy * 0.48) * (0.4 + this.settings.flowStrength * 0.75);
     this.stepGrains(dt);
@@ -1216,6 +1200,7 @@ export class FinalArtwork {
     const swellStrength = (0.14 + this.bassMass * 0.22 + this.energy * 0.16) * (0.45 + this.settings.flowStrength * 0.55);
 
     const bu = this.backdropMaterial.uniforms;
+    (bu.uRoomColor.value as THREE.Color).copy(this.colorEngine.roomColor);
     bu.uBreathScale.value = this.breathScalePos;
     bu.uEnergy.value = this.energy;
 
@@ -1224,6 +1209,18 @@ export class FinalArtwork {
     const bandDensity = 3.2 + harmonicComplexity(this.tracker.amps) * 5.6;
 
     const mu = this.bodyMaterial.uniforms;
+    const prevUniforms = mu.uPrevPalette.value as THREE.Color[];
+    const nextUniforms = mu.uNextPalette.value as THREE.Color[];
+    for (let i = 0; i < 5; i += 1) {
+      prevUniforms[i].copy(this.colorEngine.prevInkSlots[i]);
+      nextUniforms[i].copy(this.colorEngine.nextInkSlots[i]);
+    }
+    const gColors = this.grainMaterial.uniforms.uGrainColors.value as THREE.Color[];
+    gColors[0].copy(this.colorEngine.nextInkSlots[3]);
+    gColors[1].copy(this.colorEngine.nextInkSlots[2]);
+    gColors[2].copy(this.colorEngine.nextInkSlots[1]);
+    gColors[3].copy(this.colorEngine.nextInkSlots[4]);
+
     mu.uBreathScale.value = this.breathScalePos;
     mu.uSwellStrength.value = swellStrength;
     mu.uFlowTime.value = this.flowTime;
@@ -1233,8 +1230,9 @@ export class FinalArtwork {
     mu.uBrightness.value = this.brightness;
     mu.uLoudnessScale.value = this.loudnessScale;
     mu.uBandDensity.value = bandDensity;
-    mu.uKeyHue.value = this.keyHue;
-    mu.uTransitionProgress.value = this.transitionProgress;
+    mu.uKeyHue.value = this.colorEngine.resolvedFilmHue;
+    mu.uRainbowFlash.value = this.colorEngine.rainbowFlash;
+    mu.uTransitionProgress.value = this.colorEngine.inkTransitionProgress;
     mu.uLensActive.value = this.lensActive;
 
     const gu = this.grainMaterial.uniforms;

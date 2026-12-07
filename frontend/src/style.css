@@ -551,6 +551,11 @@ audio { display: none; }
   align-items: center;
   cursor: pointer;
   user-select: none;
+  outline: none;
+}
+.final-waveform-track:focus-visible {
+  outline: 1px solid rgba(255, 255, 255, .45);
+  outline-offset: 4px;
 }
 .final-waveform-bars {
   width: 100%;
