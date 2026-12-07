@@ -1,4 +1,5 @@
 import { interpolateCurve, lowerBound, type AudioAnalysis } from './analysis';
+import { detectSpectralPeaks, type SpectralPeak } from './modalSurface';
 
 export type AudioFeatures = {
   bass: number;
@@ -14,12 +15,17 @@ export type AudioFeatures = {
   onsetStrength: number;
   playbackTime: number;
   analysisMapped: boolean;
+  /** Six live, logarithmically spaced spectrum bands for the visual modal study. */
+  spectralBands: number[];
+  spectralPeaks: SpectralPeak[];
 };
 
 const silent: AudioFeatures = {
   bass: 0, mid: 0, high: 0, beat: 0, beatAge: 10,
   beatPulse: 0, downbeatPulse: 0, beatPhase: 0,
   rms: 0, brightness: 0, onsetStrength: 0, playbackTime: 0, analysisMapped: false,
+  spectralBands: [0, 0, 0, 0, 0, 0],
+  spectralPeaks: [],
 };
 
 /** Local-only Web Audio analysis for a user-selected audio file. */
@@ -35,6 +41,7 @@ export class LocalAudioTrack {
   private fluxFloor = 0;
   private bandReference = { bass: 0, mid: 0, high: 0 };
   private hasBandReference = false;
+  private spectralReference = [0, 0, 0, 0, 0, 0];
   private beatCooldown = 0;
   private lastSampleTime = 0;
   private lastPublishTime = 0;
@@ -74,10 +81,11 @@ export class LocalAudioTrack {
     this.fluxFloor = 0;
     this.bandReference = { bass: 0, mid: 0, high: 0 };
     this.hasBandReference = false;
+    this.spectralReference.fill(0);
     this.beatCooldown = 0;
     this.lastSampleTime = 0;
     this.setAnalysis(null);
-    this.features = { ...silent };
+    this.features = { ...silent, spectralBands: [...silent.spectralBands], spectralPeaks: [] };
     this.publish(true);
   }
 
@@ -110,7 +118,7 @@ export class LocalAudioTrack {
     const AudioContextConstructor = window.AudioContext;
     this.context = new AudioContextConstructor();
     this.analyser = this.context.createAnalyser();
-    this.analyser.fftSize = 4096;
+    this.analyser.fftSize = 8192;
     this.analyser.smoothingTimeConstant = 0.48;
     this.source = this.context.createMediaElementSource(this.audio);
     this.source.connect(this.analyser);
@@ -128,6 +136,8 @@ export class LocalAudioTrack {
       this.features.bass *= 0.9;
       this.features.mid *= 0.9;
       this.features.high *= 0.9;
+      this.features.spectralBands = this.features.spectralBands.map((value) => value * Math.exp(-delta * 5));
+      this.features.spectralPeaks = [];
       this.features.beat *= 0.82;
       this.features.beatAge = 10;
     } else {
@@ -144,6 +154,18 @@ export class LocalAudioTrack {
       const bassRaw = energyBetween(35, 180);
       const midRaw = energyBetween(180, 2400);
       const highRaw = energyBetween(2400, 9000);
+      const spectralRanges = [[65, 115], [115, 200], [200, 350], [350, 610], [610, 1070], [1070, 1900]];
+      const spectralRaw = spectralRanges.map(([low, high]) => energyBetween(low, high));
+      const spectralPeak = Math.max(0.015, ...spectralRaw);
+      const spectralBands = spectralRaw.map((value, index) => {
+        const reference = this.spectralReference[index] || value;
+        this.spectralReference[index] = reference + (value - reference) * (value < reference ? 0.035 : 0.012);
+        const shape = Math.sqrt(value / spectralPeak);
+        const change = (value - reference) / Math.max(reference * 0.5, 0.02);
+        const target = Math.max(0, Math.min(1, 0.15 + shape * 0.68 + change * 0.17));
+        return this.features.spectralBands[index] + (target - this.features.spectralBands[index]) * (1 - Math.exp(-delta * 10));
+      });
+      const spectralPeaks = detectSpectralPeaks(this.bins, this.context?.sampleRate ?? 44100);
 
     // Track each band's recent average and express motion relative to that
     // level. Fixed multipliers quickly pegged all three meters at 100% for
@@ -185,6 +207,8 @@ export class LocalAudioTrack {
         bass: smooth(this.features.bass, bassLevel, 0.3),
         mid: smooth(this.features.mid, midLevel, 0.22),
         high: smooth(this.features.high, highLevel, 0.28),
+        spectralBands,
+        spectralPeaks,
         beat: Math.max(beatHit ? 1 : 0, this.features.beat * Math.exp(-delta * 5.5)),
         beatAge: this.features.beatAge,
       };

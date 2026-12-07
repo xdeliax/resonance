@@ -204,9 +204,11 @@ audio { display: none; }
 .live-audio-values { gap: 15px 8px; width: min(100%, 275px); margin-top: 26px; }
 .live-audio-values span { gap: 5px; color: #f8f7f2; font: 600 13px/1.2 'Roboto', Arial, sans-serif; font-variant-numeric: tabular-nums; }
 .live-audio-values b { color: #8d8d89; font-size: 8px; font-weight: 500; letter-spacing: .07em; }
-.canvas-mode-select { margin-top: 26px; }
+.cover-side { grid-column: 3; justify-self: stretch; display: grid; justify-items: center; align-content: center; gap: 43px; min-width: 0; width: 100%; }
+.cover-side .cover-thumb { grid-column: auto; justify-self: center; width: max-content; }
+.cover-side .canvas-mode-select { width: min(100%, 350px); margin: 0; text-align: center; }
 .canvas-mode-label { display: block; margin-bottom: 10px; color: #8d8d89; font-size: 9px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
-.mode-switch { width: min(100%, 248px); margin: 0 auto; gap: 0; padding: 0; border: 1px solid #f8f7f2; }
+.mode-switch { width: min(100%, 350px); margin: 0 auto; gap: 0; padding: 0; border: 1px solid #f8f7f2; }
 .mode-switch button {
   flex: 1 1 0;
   min-height: 36px;
@@ -231,6 +233,11 @@ audio { display: none; }
 .tuning-controls output { color: #bbb; font-size: 9px; }
 .tuning-controls input { height: 15px; accent-color: #f8f7f2; }
 .profile-preview { padding-top: 6px; border-color: #555; }
+.resonance-debug { display: grid; gap: 7px; border-top: 1px solid #555; padding-top: 10px; font: 8px/1.4 'Roboto Mono', monospace; letter-spacing: .025em; }
+.resonance-debug p { margin: 0; overflow-wrap: anywhere; }
+.resonance-roles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 4px; }
+.resonance-roles span { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 7px; white-space: nowrap; }
+.resonance-roles i { display: inline-block; width: 10px; height: 10px; flex: 0 0 10px; border: 1px solid #777; }
 .profile-map-labels { color: #aaa; font-size: 7px; letter-spacing: .05em; }
 
 .bottomline { justify-content: flex-end; gap: 20px; padding: 0 4.3vw; }
@@ -247,6 +254,8 @@ audio { display: none; }
   .stage { grid-template-columns: minmax(0, 1fr) minmax(0, min(100%, calc(100dvh - 138px), calc(100% - 210px))) minmax(0, .8fr); column-gap: 20px; }
   .track-meta h1 { font-size: clamp(26px, 3.4vw, 39px); }
   .cover-thumb img { width: clamp(76px, 10vw, 112px); border-width: 3px; }
+  .cover-side .mode-switch { flex-direction: column; }
+  .cover-side .mode-switch button + button { border-left: 0; border-top: 1px solid #f8f7f2; }
 }
 @media (max-width: 680px) {
   .page-shell { height: auto; min-height: 100dvh; overflow: visible; grid-template-rows: 62px auto 60px; }
@@ -260,10 +269,11 @@ audio { display: none; }
   .track-actions { flex-direction: column; margin-top: 26px; }
   .track-actions .audio-load, .track-actions .track-play { min-width: 0; }
   .live-audio-values { margin-top: 24px; }
-  .canvas-mode-select { margin-top: 24px; }
-  .mode-switch { gap: 0; }
-  .mode-switch button { padding: 7px 9px; font-size: 9px; }
-  .cover-thumb { grid-column: 1; grid-row: 3; justify-self: center; display: flex; width: max-content; margin: 0 auto 20px; }
+  .cover-side { grid-column: 1; grid-row: 3; justify-self: center; width: min(100%, 350px); gap: 44px; }
+  .cover-side .mode-switch { flex-direction: row; }
+  .cover-side .mode-switch button { padding: 7px 9px; font-size: 9px; }
+  .cover-side .mode-switch button + button { border-top: 0; border-left: 1px solid #f8f7f2; }
+  .cover-thumb { display: flex; width: max-content; margin: 0; }
   .cover-thumb img { width: 110px; border-width: 3px; }
   .cover-thumb span { opacity: 1; }
   .bottomline { min-height: 60px; padding: 10px 5vw; }
@@ -280,4 +290,27 @@ audio { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .page-shell *, .page-shell *::before, .page-shell *::after { transition-duration: 0s !important; }
+}
+
+/* Painting keeps the existing navigation; the material is the visual focus. */
+.painting-page .track-kicker, .painting-page .audio-file, .painting-page .cover-side { opacity: .55; }
+.painting-page .track-meta h1 { font-size: clamp(24px, 3vw, 48px); }
+.painting-note { display: block; font-size: 10px; letter-spacing: .13em; opacity: .5; margin-top: 14px; }
+.painting-restart { background: transparent; border: 0; color: inherit; font: inherit; font-size: 10px; letter-spacing: .1em; padding: 12px; cursor: pointer; }
+.painting-actions { position: absolute; bottom: 18px; left: 0; width: 100%; display: flex; justify-content: center; }
+.painting-actions button { background: #000c; color: white; border: 1px solid #ffffff80; padding: 12px 22px; font: inherit; font-size: 11px; letter-spacing: .14em; cursor: pointer; }
+.cover-side { container-type: inline-size; }
+.flow04-passage-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 2px; }
+.flow04-passage-actions .painting-restart { border: 1px solid rgba(248, 247, 242, .42); padding: 8px 11px; transition: background .18s ease, color .18s ease, border-color .18s ease; }
+.flow04-passage-actions .painting-restart:hover:not(:disabled) { border-color: #f8f7f2; background: #f8f7f2; color: #000; }
+.flow04-passage-actions .painting-restart:disabled { opacity: .45; cursor: wait; }
+.test-track-presets { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 4px; max-width: 260px; }
+.test-track-presets button { background: transparent; border: 1px solid rgba(248, 247, 242, .32); color: rgba(248, 247, 242, .85); font: inherit; font-size: 8px; letter-spacing: .1em; padding: 7px 9px; cursor: pointer; transition: background .18s ease, color .18s ease, border-color .18s ease; }
+.test-track-presets button:hover:not(:disabled), .test-track-presets button[aria-pressed="true"] { border-color: #f8f7f2; background: #f8f7f2; color: #000; }
+.test-track-presets button:disabled { opacity: .45; cursor: wait; }
+@container (max-width: 480px) {
+  .canvas-mode-select .mode-switch { display: grid; grid-template-columns: 1fr 1fr; }
+  .canvas-mode-select .mode-switch button { min-width: 0; border: 0; }
+  .canvas-mode-select .mode-switch button:nth-child(even) { border-left: 1px solid #f8f7f2; }
+  .canvas-mode-select .mode-switch button:nth-child(n+3) { border-top: 1px solid #f8f7f2; }
 }

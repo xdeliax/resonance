@@ -1,3 +1,5 @@
+import type { SongSignature } from './songSignature';
+
 export type AudioAnalysis = {
   schemaVersion: 1;
   audio: { fileName: string; sha256: string; durationSeconds: number; analysisSampleRate: number };
@@ -13,6 +15,7 @@ export type AudioAnalysis = {
   downbeats: number[];
   tempoEstimates: { timeSeconds: number; bpm: number }[];
   features: { times: number[]; rms: number[]; brightness: number[]; onsetStrength: number[] };
+  songProfile?: SongSignature;
 };
 
 function assertOrderedTimes(values: unknown, duration: number, label: string): asserts values is number[] {
@@ -53,6 +56,43 @@ export async function validateMatchingAnalysis(parsed: unknown, audio: File): Pr
   }
   assertOrderedTimes(data.beats, duration, 'Beat');
   assertOrderedTimes(data.downbeats, duration, 'Downbeat');
+  if (data.songProfile) {
+    const profile = data.songProfile;
+    if ((profile.version !== 1 && profile.version !== 2 && profile.version !== 3) || !Array.isArray(profile.modeWeights) || profile.modeWeights.length !== 6 ||
+      profile.modeWeights.some((value) => !Number.isFinite(value) || value < 0 || value > 1) ||
+      !Array.isArray(profile.sections) || profile.sections.some((section) =>
+        !Number.isFinite(section.start) || !Number.isFinite(section.end) || section.start < 0 ||
+        section.end > duration + 0.01 || section.end <= section.start ||
+        !Array.isArray(section.bands) || section.bands.length !== 3 ||
+        section.bands.some((value) => !Number.isFinite(value) || value < 0 || value > 1) ||
+        !Number.isFinite(section.energy) || !Number.isFinite(section.change) ||
+        !Number.isFinite(section.toneAngle) || !Number.isFinite(section.toneConfidence) ||
+        !Number.isInteger(section.motif) || section.motif < 0
+      ) || profile.sections.some((section, index) => index > 0 && section.start < profile.sections[index - 1].end - 0.01)) {
+      throw new Error('The song-level profile is malformed.');
+    }
+    if (profile.version >= 2) {
+      const curves = profile.modeCurves;
+      if (!curves || !Array.isArray(curves.times) || !Array.isArray(curves.bands) ||
+        curves.times.length !== curves.bands.length || curves.times.length === 0 ||
+        curves.bands.some((row) => !Array.isArray(row) || row.length !== 6 ||
+          row.some((value) => !Number.isFinite(value) || value < 0 || value > 1))) {
+        throw new Error('The song spectral memory is malformed.');
+      }
+      assertOrderedTimes(curves.times, duration, 'Song spectral memory');
+    }
+    if (profile.version === 3) {
+      const curves = profile.peakCurves;
+      if (!curves || !Array.isArray(curves.times) || !Array.isArray(curves.peaks) ||
+        curves.times.length !== curves.peaks.length || curves.times.length === 0 ||
+        curves.peaks.some((row) => !Array.isArray(row) || row.length > 8 || row.some((peak) =>
+          !peak || !Number.isFinite(peak.hz) || peak.hz < 65 || peak.hz > 1900 ||
+          !Number.isFinite(peak.energy) || peak.energy < 0 || peak.energy > 1))) {
+        throw new Error('The song spectral peak memory is malformed.');
+      }
+      assertOrderedTimes(curves.times, duration, 'Song spectral peaks');
+    }
+  }
   if (!Array.isArray(data.tempoEstimates) || data.tempoEstimates.some((item) =>
     !item || !Number.isFinite(item.timeSeconds) || item.timeSeconds < 0 || item.timeSeconds > duration ||
     !Number.isFinite(item.bpm) || item.bpm <= 0

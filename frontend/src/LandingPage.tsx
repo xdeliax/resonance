@@ -17,6 +17,8 @@ type LandingPageProps = {
 const TITLE_TREATMENTS = [
   'condensed', 'rounded', 'blackletter', 'industrial', 'dotted', 'script', 'wide',
 ] as const;
+const TITLE_ANIMATION_ENABLED = false;
+const STATIC_TITLE_FRAME = 2; // Astloch
 
 type Point = readonly [number, number];
 
@@ -111,7 +113,7 @@ function DottedWord() {
 function HeroTitle() {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const wordRefs = useRef<(HTMLSpanElement | null)[]>([]);
-  const [frame, setFrame] = useState(0);
+  const [frame, setFrame] = useState(STATIC_TITLE_FRAME);
   const [scales, setScales] = useState<number[]>(TITLE_TREATMENTS.map(() => 1));
   const [fontsReady, setFontsReady] = useState(false);
   const [cycleReady, setCycleReady] = useState(false);
@@ -139,14 +141,14 @@ function HeroTitle() {
     const media = window.matchMedia('(prefers-reduced-motion: reduce)');
     const changed = () => {
       setReducedMotion(media.matches);
-      if (media.matches) setFrame(0);
+      if (media.matches) setFrame(STATIC_TITLE_FRAME);
     };
     media.addEventListener('change', changed);
     return () => media.removeEventListener('change', changed);
   }, []);
 
   useEffect(() => {
-    if (reducedMotion || !cycleReady || !framesMeasured) return;
+    if (!TITLE_ANIMATION_ENABLED || reducedMotion || !cycleReady || !framesMeasured) return;
     const timer = window.setInterval(() => setFrame((current) => (current + 1) % TITLE_TREATMENTS.length), 210);
     return () => window.clearInterval(timer);
   }, [cycleReady, framesMeasured, reducedMotion]);

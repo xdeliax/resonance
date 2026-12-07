@@ -175,6 +175,8 @@ export class Artwork {
     bass: 0, mid: 0, high: 0, beat: 0, beatAge: 10,
     beatPulse: 0, downbeatPulse: 0, beatPhase: 0,
     rms: 0, brightness: 0, onsetStrength: 0, playbackTime: 0, analysisMapped: false,
+    spectralBands: [0, 0, 0, 0, 0, 0],
+    spectralPeaks: [],
   };
   private audioSource?: AudioFeatureSource;
   private settings = { ...defaults };

@@ -34,7 +34,7 @@ function accentSector(red: number, green: number, blue: number) {
   return hue < 0 ? -1 : Math.floor(hue / 30);
 }
 
-function paletteFrom(pixels: Uint8ClampedArray) {
+export function paletteFromPixels(pixels: Uint8ClampedArray) {
   const bins = new Map<number, { count: number; red: number; green: number; blue: number }>();
   for (let offset = 0; offset < pixels.length; offset += 4) {
     const red = pixels[offset];
@@ -205,7 +205,7 @@ export async function analyzeCover(source: string): Promise<CoverVisualProfile> 
     }
   }
 
-  const palette = paletteFrom(pixels);
+  const palette = paletteFromPixels(pixels);
   return {
     source,
     aspect,

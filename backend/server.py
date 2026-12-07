@@ -26,23 +26,23 @@ MAX_LIBRARY_AUDIO_BYTES = 40 * 1024 * 1024
 AUDIUS_API = "https://api.audius.co/v1"
 AUDIUS_APP = "ResonanceVisualStudy"
 TRACK_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-# Handpicked house and Afro house tracks with distinct artwork. Featured
-# metadata is refreshed from Audius; stream availability can change separately.
+# Featured tracks span contrasting genres for visual and audio comparison.
+# Metadata is refreshed from Audius; stream availability can change separately.
 FEATURED_TRACK_IDS = (
-    "WNKrwql",  # Move (Siente Nefzak Remix) — Nefzak
-    "XVR3dKa",  # Unfold Your Heart (Kamilo Sanclemente Remix) — Pandhora
-    "NlX69qN",  # Love — Danny Quest & Wolsh
-    "V43vZ4a",  # Dune Ritual - Calor — Chakra Records
+    "JGOYk",    # The Master — Metalsix (metal)
+    "bKVP9Wy",  # Jazz Funk In Da House — Ljazz (instrumental jazz funk)
+    "amP5r",    # Dream (Instrumental) — Iration (reggae)
+    "laR8A",    # Psychedelic Science — Marshmalien
     "y232E",    # That's House Music — Arnold & Lane
-    "rbxyzNQ",  # BELLA — RDJMB
+    "91av0",    # Neon Jungle — CloZee (melodic electronic)
 )
 FEATURED_DISPLAY = {
-    "WNKrwql": ("Move (Siente Nefzak Remix)", "Adam Port, Stryv, Keinemusik, Orso, Malachiii · Nefzak"),
-    "XVR3dKa": ("Unfold Your Heart (Kamilo Sanclemente Remix)", "Pandhora & Cahelo"),
-    "NlX69qN": ("Love", "Danny Quest & Wolsh"),
-    "V43vZ4a": ("Calor | حار", "Dune Ritual"),
+    "JGOYk": ("The Master", "Metalsix"),
+    "bKVP9Wy": ("Jazz Funk In Da House", "Ljazz"),
+    "amP5r": ("Dream (Instrumental)", "Iration"),
+    "laR8A": ("Psychedelic Science", "Marshmalien"),
     "y232E": ("That's House Music", "Arnold & Lane"),
-    "rbxyzNQ": ("BELLA", "RDJMB"),
+    "91av0": ("Neon Jungle", "CloZee"),
 }
 FEATURED_CACHE_SECONDS = 15 * 60
 _featured_cache: tuple[float, list[dict]] | None = None

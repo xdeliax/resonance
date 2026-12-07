@@ -145,6 +145,7 @@ def valid_times(values: Any, duration: float, label: str) -> list[float]:
 def make_analysis(audio_path: Path, digest: str, requested_device: str) -> dict[str, Any]:
     import librosa
     import numpy as np
+    from song_profile import analyze_song_profile_file
 
     duration, sample_rate, hop_length, features = analyze_features(audio_path)
     raw_beats, raw_downbeats, device = run_beat_tracker(audio_path, requested_device)
@@ -195,6 +196,7 @@ def make_analysis(audio_path: Path, digest: str, requested_device: str) -> dict[
             "brightness": features["brightness"],
             "onsetStrength": features["onsetStrength"],
         },
+        "songProfile": analyze_song_profile_file(audio_path),
     }
 
 
@@ -267,6 +269,13 @@ def main() -> int:
 
     if cached is not None:
         data = cached
+        profile = data.get("songProfile")
+        peak_rows = profile.get("peakCurves", {}).get("peaks", []) if isinstance(profile, dict) else []
+        if (not isinstance(profile, dict) or profile.get("version") != 3 or not peak_rows
+                or any(not isinstance(peak, dict) for row in peak_rows for peak in row)):
+            from song_profile import analyze_song_profile_file
+            data["songProfile"] = analyze_song_profile_file(audio_path)
+            cache_path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
         print(f"Using cached analysis: {cache_path}")
     else:
         data = make_analysis(audio_path, digest, args.device)

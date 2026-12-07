@@ -1,20 +1,38 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Pause, Play } from 'lucide-react';
-import { Artwork, type ArtworkSettings } from './artwork';
+import { type ArtworkSettings } from './artwork';
 import { LocalAudioTrack, type AudioFeatures } from './audio';
 import { validateMatchingAnalysis, type AudioAnalysis } from './analysis';
 import { analyzeCover, type CoverVisualProfile } from './coverProfile';
 import { CoverProfilePreview } from './CoverProfilePreview';
 import { FlowStudyArtwork } from './flowStudy';
+import { ResonanceStudyArtwork, type ResonanceDiagnostics } from './resonanceStudy';
+import { PhysicalPlateArtwork, type PhysicalPlateDiagnostics } from './physicalPlate';
+import { DEFAULT_PLATE, type PlateParameters } from './physicalPlateModel';
 import { LandingPage, type LibraryTrack } from './LandingPage';
 import './landing.css';
+import { Flow04Artwork } from './flow04Scene';
+import type { Flow04Diagnostics } from './flow04Motion';
+import { LoomArtwork } from './loomScene';
+import { HorizonArtwork } from './horizonScene';
+import { OpticsArtwork } from './opticsScene';
+import { MonumentArtwork } from './monumentScene';
+import { FinalArtwork } from './finalScene';
 
-const initialSettings: ArtworkSettings = { movement: 1.25, speed: 1, particleSize: 2, mouseForce: 0.2, flowStrength: 0.8, persistence: 0.94, ribbonThickness: 1, audioInfluence: 0.7 };
+const initialSettings: ArtworkSettings = { movement: 1.25, speed: 1, particleSize: 2, mouseForce: 0.2, flowStrength: 0.8, persistence: 0.94, ribbonThickness: 1, audioInfluence: 1.5 };
+const FLOW04_PASSAGE_LEAD_IN = 74;
+
+function formatClock(seconds: number) {
+  const whole = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement>(null);
   const audioElementRef = useRef<HTMLAudioElement>(null);
-  const artworkRef = useRef<Artwork | FlowStudyArtwork | null>(null);
+  const artworkRef = useRef<FlowStudyArtwork | ResonanceStudyArtwork | PhysicalPlateArtwork | Flow04Artwork | LoomArtwork | HorizonArtwork | OpticsArtwork | MonumentArtwork | FinalArtwork | null>(null);
   const audioTrackRef = useRef<LocalAudioTrack | null>(null);
   const [paused, setPaused] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -27,8 +45,9 @@ export default function App() {
   const [coverUrl, setCoverUrl] = useState('/assets/cover1.jpeg');
   const [coverName, setCoverName] = useState('ORIGINAL COVER');
   const [coverProfile, setCoverProfile] = useState<CoverVisualProfile | null>(null);
-  const [mode, setMode] = useState<'flow' | 'particles'>('flow');
+  const [mode, setMode] = useState<'final' | 'monument' | 'optics' | 'horizon' | 'flow04' | 'loom' | 'flow' | 'resonance' | 'physical'>('final');
   const audioFileRef = useRef<File | null>(null);
+  const strokesFileRef = useRef<File | null>(null);
   const analysisPromiseRef = useRef<Promise<boolean> | null>(null);
   const selectionIdRef = useRef(0);
   const libraryAbortRef = useRef<AbortController | null>(null);
@@ -38,10 +57,16 @@ export default function App() {
     bass: 0, mid: 0, high: 0, beat: 0, beatAge: 10,
     beatPulse: 0, downbeatPulse: 0, beatPhase: 0,
     rms: 0, brightness: 0, onsetStrength: 0, playbackTime: 0, analysisMapped: false,
+    spectralBands: [0, 0, 0, 0, 0, 0],
+    spectralPeaks: [],
   });
   const [analysis, setAnalysis] = useState<AudioAnalysis | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [settings, setSettings] = useState(initialSettings);
+  const [resonanceDebug, setResonanceDebug] = useState<ResonanceDiagnostics | null>(null);
+  const [physicalDebug, setPhysicalDebug] = useState<PhysicalPlateDiagnostics | null>(null);
+  const [flow04Debug, setFlow04Debug] = useState<Flow04Diagnostics | null>(null);
+  const [plateParameters, setPlateParameters] = useState<PlateParameters>({ ...DEFAULT_PLATE });
   const coverUrlRef = useRef('/assets/cover1.jpeg');
 
   useEffect(() => {
@@ -66,19 +91,28 @@ export default function App() {
     return () => { cancelled = true; };
   }, [coverUrl]);
 
-  const profileForRenderer = mode === 'flow' && coverProfile?.source === coverUrl ? coverProfile : null;
+  const profileForRenderer = mode !== 'flow04' && coverProfile?.source === coverUrl ? coverProfile : null;
   useEffect(() => {
     const host = mountRef.current;
-    if (page !== 'artwork' || !host || (mode === 'flow' && !profileForRenderer)) return;
+    if (page !== 'artwork' || !host || (mode !== 'flow04' && !profileForRenderer)) return;
     let cancelled = false;
-    let artwork: Artwork | FlowStudyArtwork | null = null;
+    let artwork: FlowStudyArtwork | ResonanceStudyArtwork | PhysicalPlateArtwork | Flow04Artwork | LoomArtwork | HorizonArtwork | OpticsArtwork | MonumentArtwork | FinalArtwork | null = null;
     try {
-      const created = mode === 'flow'
-        ? new FlowStudyArtwork(host, profileForRenderer!, settings)
-        : new Artwork(host, coverUrl);
+      const created = mode === 'final' ? new FinalArtwork(host, profileForRenderer!, settings)
+        : mode === 'monument' ? new MonumentArtwork(host, profileForRenderer!, settings)
+        : mode === 'optics' ? new OpticsArtwork(host, coverUrl, profileForRenderer!, settings)
+        : mode === 'horizon' ? new HorizonArtwork(host, profileForRenderer!, settings)
+        : mode === 'flow04' ? new Flow04Artwork(host, settings)
+        : mode === 'loom' ? new LoomArtwork(host, profileForRenderer!, settings)
+        : mode === 'flow' ? new FlowStudyArtwork(host, profileForRenderer!, settings)
+        : mode === 'resonance' ? new ResonanceStudyArtwork(host, profileForRenderer!, settings)
+        : new PhysicalPlateArtwork(host, profileForRenderer!, settings);
       artwork = created;
       artworkRef.current = created;
       created.setAudioSource(audioTrackRef.current ?? undefined);
+      if (created instanceof Flow04Artwork && audioElementRef.current) created.bindPlayback(audioElementRef.current, () => setAudioPlaying(false));
+      created.setAnalysis(analysis);
+      if (created instanceof PhysicalPlateArtwork) created.setPlateParameters(plateParameters);
       created.setSettings(settings);
       created.setPaused(paused);
       created.load().catch((reason: unknown) => {
@@ -99,10 +133,39 @@ export default function App() {
   }, [mode, coverUrl, profileForRenderer, page]);
 
   useEffect(() => { artworkRef.current?.setSettings(settings); }, [settings]);
+  useEffect(() => {
+    if (artworkRef.current instanceof PhysicalPlateArtwork) {
+      artworkRef.current.setPlateParameters(plateParameters);
+    }
+  }, [plateParameters]);
   useEffect(() => { artworkRef.current?.setPaused(paused); }, [paused]);
   useEffect(() => {
-    if (artworkRef.current instanceof FlowStudyArtwork) artworkRef.current.setAnalysis(analysis);
+    artworkRef.current?.setAnalysis(analysis);
   }, [analysis, mode, profileForRenderer, page]);
+  useEffect(() => {
+    if (mode !== 'flow04' || page !== 'artwork') return;
+    const timer = window.setInterval(() => {
+      const artwork = artworkRef.current;
+      if (artwork instanceof Flow04Artwork) setFlow04Debug(artwork.getDiagnostics());
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [mode, page]);
+  useEffect(() => {
+    if (mode !== 'resonance' || page !== 'artwork') return;
+    const timer = window.setInterval(() => {
+      const artwork = artworkRef.current;
+      if (artwork instanceof ResonanceStudyArtwork) setResonanceDebug(artwork.getDiagnostics());
+    }, 300);
+    return () => window.clearInterval(timer);
+  }, [mode, page]);
+  useEffect(() => {
+    if (mode !== 'physical' || page !== 'artwork') return;
+    const timer = window.setInterval(() => {
+      const artwork = artworkRef.current;
+      if (artwork instanceof PhysicalPlateArtwork) setPhysicalDebug(artwork.getDiagnostics());
+    }, 300);
+    return () => window.clearInterval(timer);
+  }, [mode, page]);
   useEffect(() => () => {
     if (coverUrlRef.current.startsWith('blob:')) URL.revokeObjectURL(coverUrlRef.current);
     libraryAbortRef.current?.abort();
@@ -130,16 +193,42 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const togglePause = () => {
+  useEffect(() => {
+    if (mode !== 'flow04') return;
+    const pauseWhenHidden = () => { if (document.hidden) { audioTrackRef.current?.pause(); setAudioPlaying(false); } };
+    document.addEventListener('visibilitychange', pauseWhenHidden);
+    return () => document.removeEventListener('visibilitychange', pauseWhenHidden);
+  }, [mode]);
+
+  const togglePause = async () => {
     const next = !paused;
     setPaused(next);
     artworkRef.current?.setPaused(next);
+    if (mode === 'flow04') {
+      const track = audioTrackRef.current;
+      if (next) {
+        track?.pause();
+        setAudioPlaying(false);
+      } else if (track && audioFileRef.current && hasStarted && !audioElementRef.current?.ended) {
+        try {
+          if (artworkRef.current instanceof Flow04Artwork) artworkRef.current.preparePlayback();
+          await track.play();
+          setAudioPlaying(true);
+        } catch (reason) {
+          setAudioError(reason instanceof Error ? reason.message : 'Audio playback could not resume.');
+        }
+      }
+    }
   };
 
   const updateSetting = (key: keyof ArtworkSettings, value: number) => {
     const next = { ...settings, [key]: value };
     setSettings(next);
     artworkRef.current?.setSettings(next);
+  };
+
+  const updatePlate = (key: keyof PlateParameters, value: number) => {
+    setPlateParameters((current) => ({ ...current, [key]: value }));
   };
 
   const loadCover = (event: ChangeEvent<HTMLInputElement>) => {
@@ -162,6 +251,7 @@ export default function App() {
     libraryAbortRef.current?.abort();
     analysisPromiseRef.current = null;
     audioFileRef.current = file;
+    strokesFileRef.current = file;
     audioTrackRef.current.load(file);
     setAnalysis(null);
     setAnalyzing(false);
@@ -210,12 +300,81 @@ export default function App() {
       }
       setLoadingTrack(false);
       if (!(await analyzeSelectedAudio(file)) || selectionId !== selectionIdRef.current) return;
+      if (artworkRef.current instanceof Flow04Artwork) { artworkRef.current.preparePlayback(); setPaused(false); }
       await track.play();
       setAudioPlaying(true);
       setHasStarted(true);
     } catch (reason) {
       if (!controller.signal.aborted && selectionId === selectionIdRef.current) {
         setAudioError(reason instanceof Error ? reason.message : 'Could not load this track.');
+      }
+    } finally {
+      if (selectionId === selectionIdRef.current) setLoadingTrack(false);
+    }
+  };
+
+  const selectTestPreset = async (preset: 'strokes' | 'nirvana') => {
+    const selectionId = ++selectionIdRef.current;
+    libraryAbortRef.current?.abort();
+    const controller = new AbortController();
+    libraryAbortRef.current = controller;
+    audioTrackRef.current?.pause();
+    analysisPromiseRef.current = null;
+    setAnalysis(null);
+    setAnalyzing(false);
+    setAudioPlaying(false);
+    setHasStarted(false);
+    setAudioError(null);
+
+    if (preset === 'strokes') {
+      if (coverUrlRef.current.startsWith('blob:')) URL.revokeObjectURL(coverUrlRef.current);
+      coverUrlRef.current = '/assets/cover1.jpeg';
+      setCoverUrl('/assets/cover1.jpeg');
+      setCoverName('The Adults Are Talking cover art');
+      setAudioArtist('THE STROKES');
+      const saved = strokesFileRef.current;
+      audioFileRef.current = saved;
+      if (saved && audioTrackRef.current) {
+        audioTrackRef.current.load(saved);
+        setAudioName(saved.name.replace(/\.[^.]+$/, ''));
+        await analyzeSelectedAudio(saved);
+      } else {
+        setAudioName(null);
+      }
+      return;
+    }
+
+    setAudioName('Smells Like Teen Spirit');
+    setAudioArtist('NIRVANA');
+    if (coverUrlRef.current.startsWith('blob:')) URL.revokeObjectURL(coverUrlRef.current);
+    coverUrlRef.current = '/assets/nirvana-cover.jpg';
+    setCoverUrl('/assets/nirvana-cover.jpg');
+    setCoverName('Nirvana Nevermind cover art');
+    setLoadingTrack(true);
+    try {
+      const response = await fetch('/assets/nirvana-teen-spirit.mp3', { signal: controller.signal });
+      if (!response.ok) throw new Error('Could not load Smells Like Teen Spirit audio.');
+      const blob = await response.blob();
+      if (selectionId !== selectionIdRef.current) return;
+      const file = new File([blob], 'nirvana-teen-spirit.mp3', { type: 'audio/mpeg' });
+      const track = audioTrackRef.current;
+      if (!track) return;
+      audioFileRef.current = file;
+      track.load(file);
+      setLoadingTrack(false);
+      if (!(await analyzeSelectedAudio(file)) || selectionId !== selectionIdRef.current) return;
+      try {
+        await track.play();
+        if (selectionId === selectionIdRef.current) {
+          setAudioPlaying(true);
+          setHasStarted(true);
+        }
+      } catch {
+        // Autoplay policy may wait for explicit PLAY click; track is analyzed and ready.
+      }
+    } catch (reason) {
+      if (!controller.signal.aborted && selectionId === selectionIdRef.current) {
+        setAudioError(reason instanceof Error ? reason.message : 'Could not load test track.');
       }
     } finally {
       if (selectionId === selectionIdRef.current) setLoadingTrack(false);
@@ -248,6 +407,7 @@ export default function App() {
       if (audioFileRef.current !== trackFile) throw new Error('The selected track changed during analysis. Run analysis again for the current track.');
       const matched = await validateMatchingAnalysis(result, trackFile);
       audioTrack.setAnalysis(matched);
+      if (artworkRef.current instanceof Flow04Artwork) artworkRef.current.setAnalysis(matched);
       setAnalysis(matched);
       setAudioError(null);
       return true;
@@ -279,12 +439,43 @@ export default function App() {
     }
     try {
       if (!analysis && !(await analyzeSelectedAudio())) return;
+      if (artworkRef.current instanceof Flow04Artwork) { artworkRef.current.preparePlayback(); setPaused(false); }
       await track.play();
       setAudioPlaying(true);
       setHasStarted(true);
     } catch (reason) {
       setAudioError(reason instanceof Error ? reason.message : 'Audio playback could not start.');
     }
+  };
+
+  const replayFlow04Passage = async () => {
+    const artwork = artworkRef.current;
+    if (!(artwork instanceof Flow04Artwork)) return;
+    setAudioError(null);
+    setPaused(false);
+    const track = audioTrackRef.current;
+    if (track && audioFileRef.current) {
+      try {
+        if (!analysis && !(await analyzeSelectedAudio())) return;
+        artwork.replayAt(FLOW04_PASSAGE_LEAD_IN, false);
+        await track.play();
+        setAudioPlaying(true);
+        setHasStarted(true);
+      } catch (reason) {
+        setAudioError(reason instanceof Error ? reason.message : 'Passage replay could not start.');
+      }
+    } else {
+      artwork.replayAt(FLOW04_PASSAGE_LEAD_IN, true);
+    }
+  };
+
+  const restartFlow04 = () => {
+    const artwork = artworkRef.current;
+    if (!(artwork instanceof Flow04Artwork)) return;
+    setAudioError(null);
+    setPaused(false);
+    artwork.restart();
+    setAudioPlaying(false);
   };
 
   const showLanding = (section: 'top' | 'collection' | 'about' = 'top') => {
@@ -348,6 +539,27 @@ export default function App() {
               {audioPlaying ? <Pause size={12} strokeWidth={1.8} /> : analyzing ? null : <Play size={12} strokeWidth={1.8} />}
               <span>{loadingTrack ? 'LOADING…' : analyzing ? 'ANALYZING…' : audioPlaying ? 'PAUSE' : 'PLAY'}</span>
             </button>
+            <div className="test-track-presets" role="group" aria-label="Test song presets">
+              <button type="button" aria-pressed={coverUrl === '/assets/cover1.jpeg'} onClick={() => void selectTestPreset('strokes')} disabled={loadingTrack}>
+                THE ADULTS ARE TALKING
+              </button>
+              <button type="button" aria-pressed={coverUrl === '/assets/nirvana-cover.jpg'} onClick={() => void selectTestPreset('nirvana')} disabled={loadingTrack}>
+                SMELLS LIKE TEEN SPIRIT
+              </button>
+            </div>
+            {mode === 'flow04' && <>
+              <span className="painting-note">
+                FLOW 04 · {flow04Debug ? `${flow04Debug.phaseName} · ${formatClock(flow04Debug.time)}` : 'PANEL 04 × RESONANCE'}
+              </span>
+              <div className="flow04-passage-actions">
+                <button className="painting-restart" type="button" onClick={replayFlow04Passage} disabled={loadingTrack || analyzing} title="Replay 1:20–2:10 surge with 6s lead-in">
+                  REPLAY 1:20–2:10
+                </button>
+                <button className="painting-restart" type="button" onClick={restartFlow04}>
+                  RESTART
+                </button>
+              </div>
+            </>}
           </div>
           {analysis && hasStarted && (
             <div className="live-audio-values" aria-label="Live audio analysis values" aria-live="polite">
@@ -359,21 +571,121 @@ export default function App() {
               <span><b>ONSET</b>{audioFeatures.onsetStrength.toFixed(2)}</span>
             </div>
           )}
-          <div className="canvas-mode-select">
-            <span className="canvas-mode-label">VISUAL MODE</span>
-            <div className="mode-switch" role="group" aria-label="Artwork mode">
-              <button type="button" aria-pressed={mode === 'flow'} onClick={() => setMode('flow')}>FLOW STUDY</button>
-              <button type="button" aria-pressed={mode === 'particles'} onClick={() => setMode('particles')}>PARTICLES</button>
-            </div>
-          </div>
         </div>
-        <div className="art-frame" aria-label={mode === 'flow' ? 'Flow Study artwork' : 'Particle artwork'}>
+        <div className="art-frame" aria-label={mode === 'final' ? 'Final fused living organism artwork' : mode === 'monument' ? 'The Living Monument sculptural cinema artwork' : mode === 'optics' ? 'Optics and Caustics refracted glass artwork' : mode === 'horizon' ? 'Time-Slice Horizon Canyon 3D artwork' : mode === 'flow04' ? 'Panel 04 Flow × Resonance artwork' : mode === 'loom' ? 'Acoustic Loom 3D thread artwork' : mode === 'flow' ? 'Flow Study artwork' : mode === 'resonance' ? 'Resonance Study artwork' : 'Resonance artwork'}>
           <div className="canvas-mount" ref={mountRef} />
           {error && <div className="fallback" role="alert"><span className="fallback-mark">R</span><p>{error}</p></div>}
           <details className="tuning">
-            <summary>{mode === 'flow' ? 'FLOW / TUNE' : 'MOVE / TUNE'}</summary>
+            <summary>{mode === 'final' ? 'FINAL / TUNE' : mode === 'monument' ? 'MONUMENT / TUNE' : mode === 'optics' ? 'OPTICS / TUNE' : mode === 'horizon' ? 'HORIZON / TUNE' : mode === 'flow04' ? 'FLOW 04 / TUNE' : mode === 'loom' ? 'LOOM / TUNE' : mode === 'flow' ? 'FLOW / TUNE' : mode === 'resonance' ? 'RESONANCE STUDY / TUNE' : 'RESONANCE / TUNE'}</summary>
             <div className="tuning-controls">
-              {mode === 'flow' ? (
+              {mode === 'final' ? (
+                <>
+                  <label>Skin flow &amp; swell <output>{settings.flowStrength.toFixed(2)}</output>
+                    <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
+                  </label>
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+                  </label>
+                  {profileForRenderer && <CoverProfilePreview profile={profileForRenderer} />}
+                </>
+              ) : mode === 'monument' ? (
+                <>
+                  <label>Sculptural fold <output>{settings.flowStrength.toFixed(2)}</output>
+                    <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
+                  </label>
+                  <label>Mineral grain <output>{settings.ribbonThickness.toFixed(2)}</output>
+                    <input type="range" min="0.45" max="2.5" step="0.05" value={settings.ribbonThickness} onChange={(event) => updateSetting('ribbonThickness', Number(event.target.value))} />
+                  </label>
+                  <label>Touch pull <output>{settings.mouseForce.toFixed(2)}</output>
+                    <input type="range" min="0" max="0.55" step="0.01" value={settings.mouseForce} onChange={(event) => updateSetting('mouseForce', Number(event.target.value))} />
+                  </label>
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+                  </label>
+                  {profileForRenderer && <CoverProfilePreview profile={profileForRenderer} />}
+                </>
+              ) : mode === 'optics' ? (
+                <>
+                  <label>Glass refraction <output>{settings.flowStrength.toFixed(2)}</output>
+                    <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
+                  </label>
+                  <label>Caustic shimmer <output>{settings.ribbonThickness.toFixed(2)}</output>
+                    <input type="range" min="0.45" max="2.5" step="0.05" value={settings.ribbonThickness} onChange={(event) => updateSetting('ribbonThickness', Number(event.target.value))} />
+                  </label>
+                  <label>Ripple force <output>{settings.mouseForce.toFixed(2)}</output>
+                    <input type="range" min="0" max="0.55" step="0.01" value={settings.mouseForce} onChange={(event) => updateSetting('mouseForce', Number(event.target.value))} />
+                  </label>
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+                  </label>
+                  {profileForRenderer && <CoverProfilePreview profile={profileForRenderer} />}
+                </>
+              ) : mode === 'horizon' ? (
+                <>
+                  <label>Ridge height <output>{settings.flowStrength.toFixed(2)}</output>
+                    <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
+                  </label>
+                  <label>Contour thickness <output>{settings.ribbonThickness.toFixed(2)}</output>
+                    <input type="range" min="0.45" max="2.5" step="0.05" value={settings.ribbonThickness} onChange={(event) => updateSetting('ribbonThickness', Number(event.target.value))} />
+                  </label>
+                  <label>Cursor carve <output>{settings.mouseForce.toFixed(2)}</output>
+                    <input type="range" min="0" max="0.55" step="0.01" value={settings.mouseForce} onChange={(event) => updateSetting('mouseForce', Number(event.target.value))} />
+                  </label>
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+                  </label>
+                  {profileForRenderer && <CoverProfilePreview profile={profileForRenderer} />}
+                </>
+              ) : mode === 'loom' ? (
+                <>
+                  <label>Flight &amp; drift <output>{settings.flowStrength.toFixed(2)}</output>
+                    <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
+                  </label>
+                  <label>Thread thickness <output>{settings.ribbonThickness.toFixed(2)}</output>
+                    <input type="range" min="0.45" max="2.5" step="0.05" value={settings.ribbonThickness} onChange={(event) => updateSetting('ribbonThickness', Number(event.target.value))} />
+                  </label>
+                  <label>Plectrum force <output>{settings.mouseForce.toFixed(2)}</output>
+                    <input type="range" min="0" max="0.55" step="0.01" value={settings.mouseForce} onChange={(event) => updateSetting('mouseForce', Number(event.target.value))} />
+                  </label>
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+                  </label>
+                  {profileForRenderer && <CoverProfilePreview profile={profileForRenderer} />}
+                </>
+              ) : mode === 'flow04' ? (
+                <>
+                  <label>Flow strength <output>{settings.flowStrength.toFixed(2)}</output>
+                    <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
+                  </label>
+                  <label>Persistence <output>{settings.persistence.toFixed(3)}</output>
+                    <input type="range" min="0.78" max="0.985" step="0.005" value={settings.persistence} onChange={(event) => updateSetting('persistence', Number(event.target.value))} />
+                  </label>
+                  <label>Ribbon thickness <output>{settings.ribbonThickness.toFixed(2)}</output>
+                    <input type="range" min="0.45" max="2.5" step="0.05" value={settings.ribbonThickness} onChange={(event) => updateSetting('ribbonThickness', Number(event.target.value))} />
+                  </label>
+                  <label>Grain scale <output>{settings.particleSize.toFixed(2)}</output>
+                    <input type="range" min="0.8" max="3.2" step="0.1" value={settings.particleSize} onChange={(event) => updateSetting('particleSize', Number(event.target.value))} />
+                  </label>
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+                  </label>
+                  {flow04Debug && <div className="resonance-debug" aria-label="Flow 04 diagnostics">
+                    <p>SCORE · {flow04Debug.phaseName} ({formatClock(flow04Debug.time)})</p>
+                    <p>WAVE PEAK · {flow04Debug.peakWave.toFixed(3)} · PLATE · {flow04Debug.plateDrive.toFixed(2)}</p>
+                    <p>BEATS · {flow04Debug.beatCount} · ATTACKS · {flow04Debug.attackCount}</p>
+                    <p>ENERGY {flow04Debug.energy.toFixed(2)} · DETAIL {flow04Debug.detail.toFixed(2)} · FWD {flow04Debug.forward.toFixed(2)}</p>
+                    <div className="resonance-roles">
+                      <span><i style={{ backgroundColor: '#08687a' }} />TEAL #08687a</span>
+                      <span><i style={{ backgroundColor: '#169ab0' }} />CERULEAN #169ab0</span>
+                      <span><i style={{ backgroundColor: '#e5a310' }} />OCHRE #e5a310</span>
+                      <span><i style={{ backgroundColor: '#f4be2c' }} />GOLD #f4be2c</span>
+                      <span><i style={{ backgroundColor: '#f2eadc' }} />CREAM #f2eadc</span>
+                      <span><i style={{ backgroundColor: '#111315' }} />INK #111315</span>
+                      <span><i style={{ backgroundColor: '#d9381e' }} />VERMILION #d9381e</span>
+                    </div>
+                  </div>}
+                </>
+              ) : mode === 'flow' ? (
                 <>
                   <label>Flow strength <output>{settings.flowStrength.toFixed(2)}</output>
                     <input type="range" min="0.2" max="1.5" step="0.05" value={settings.flowStrength} onChange={(event) => updateSetting('flowStrength', Number(event.target.value))} />
@@ -389,30 +701,68 @@ export default function App() {
                   </label>
                   {profileForRenderer && <CoverProfilePreview profile={profileForRenderer} />}
                 </>
+              ) : mode === 'physical' ? (
+                <>
+                  <label>Plate size <output>{(plateParameters.sideMeters * 100).toFixed(0)} cm</output>
+                    <input type="range" min="0.2" max="0.45" step="0.01" value={plateParameters.sideMeters} onChange={(event) => updatePlate('sideMeters', Number(event.target.value))} />
+                  </label>
+                  <label>Thickness <output>{(plateParameters.thicknessMeters * 1000).toFixed(1)} mm</output>
+                    <input type="range" min="0.0006" max="0.0025" step="0.0001" value={plateParameters.thicknessMeters} onChange={(event) => updatePlate('thicknessMeters', Number(event.target.value))} />
+                  </label>
+                  <label>Damping <output>{plateParameters.dampingRatio.toFixed(3)}</output>
+                    <input type="range" min="0.012" max="0.1" step="0.002" value={plateParameters.dampingRatio} onChange={(event) => updatePlate('dampingRatio', Number(event.target.value))} />
+                  </label>
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
+                  </label>
+                  {physicalDebug && <div className="resonance-debug" aria-label="Physical Plate diagnostics">
+                    <p>SOURCE · {physicalDebug.source.toUpperCase()}{physicalDebug.source === 'preview' ? ' / 108 HZ DEMO TONE' : ''}</p>
+                    <p>ACRYLIC · 4 SUPPORTED EDGES · FUNDAMENTAL {physicalDebug.fundamentalHz.toFixed(1)} HZ</p>
+                    <p>PEAKS · {physicalDebug.peaks.map((peak) => `${peak.hz.toFixed(0)} Hz`).join(' · ') || 'WAITING FOR AUDIO'}</p>
+                    <p>MODES · {physicalDebug.modes.map((item) => `${item.id} ${item.hz.toFixed(0)} Hz / ${item.strength.toFixed(2)}`).join(' · ')}</p>
+                    <div className="resonance-roles">{(['ground', 'primary', 'secondary', 'accent', 'light', 'shadow'] as const).map((role) =>
+                      <span key={role}><i style={{ backgroundColor: physicalDebug.palette[role] }} />{role.toUpperCase()} {physicalDebug.palette[role]}</span>)}</div>
+                  </div>}
+                </>
               ) : (
                 <>
-                  <label>Movement <output>{settings.movement.toFixed(2)}</output>
-                    <input type="range" min="0.35" max="2.4" step="0.05" value={settings.movement} onChange={(event) => updateSetting('movement', Number(event.target.value))} />
+                  <label>Audio influence <output>{settings.audioInfluence.toFixed(2)}</output>
+                    <input type="range" min="0" max="1.5" step="0.05" value={settings.audioInfluence} onChange={(event) => updateSetting('audioInfluence', Number(event.target.value))} />
                   </label>
-                  <label>Speed <output>{settings.speed.toFixed(2)}</output>
-                    <input type="range" min="0.3" max="2.2" step="0.05" value={settings.speed} onChange={(event) => updateSetting('speed', Number(event.target.value))} />
-                  </label>
-                  <label>Particle size <output>{settings.particleSize.toFixed(2)}</output>
-                    <input type="range" min="0.65" max="2.8" step="0.05" value={settings.particleSize} onChange={(event) => updateSetting('particleSize', Number(event.target.value))} />
-                  </label>
-                  <label>Mouse force <output>{settings.mouseForce.toFixed(2)}</output>
-                    <input type="range" min="0" max="0.55" step="0.01" value={settings.mouseForce} onChange={(event) => updateSetting('mouseForce', Number(event.target.value))} />
-                  </label>
+                  {profileForRenderer && <CoverProfilePreview profile={profileForRenderer} />}
+                  {resonanceDebug && <div className="resonance-debug" aria-label="Resonance Study diagnostics">
+                    <p>SPECTRAL SOURCE · {resonanceDebug.source.toUpperCase()}</p>
+                    <p>PEAKS · {resonanceDebug.peaks.length ? resonanceDebug.peaks.map((peak) => `${peak.hz.toFixed(0)} Hz / ${peak.energy.toFixed(2)}`).join(' · ') : 'WAITING FOR AUDIO'}</p>
+                    <p>MODES · {resonanceDebug.modes.map((item) => `${item.id} ${item.frequency.toFixed(0)} Hz / ${item.amplitude.toFixed(2)}`).join(' · ')}</p>
+                    <p>RHYTHM · {resonanceDebug.rhythmicDensity.toFixed(2)} HITS / SECOND</p>
+                    <div className="resonance-roles">{(['ground', 'primary', 'secondary', 'accent', 'light', 'shadow'] as const).map((role) =>
+                      <span key={role}><i style={{ backgroundColor: resonanceDebug.palette[role] }} />{role.toUpperCase()} {resonanceDebug.palette[role]}</span>)}</div>
+                  </div>}
                 </>
               )}
             </div>
           </details>
         </div>
-        <label className="cover-thumb" title="Choose a cover image">
-          <img src={coverUrl} alt={coverName} />
-          <span>CHANGE COVER</span>
-          <input type="file" accept="image/*" onChange={loadCover} aria-label="Choose a cover image" />
-        </label>
+        <div className="cover-side">
+          <label className="cover-thumb" title="Choose a cover image">
+            <img src={coverUrl} alt={coverName} />
+            <span>CHANGE COVER</span>
+            <input type="file" accept="image/*" onChange={loadCover} aria-label="Choose a cover image" />
+          </label>
+          <div className="canvas-mode-select">
+            <span className="canvas-mode-label">VISUAL MODE</span>
+            <div className="mode-switch" role="group" aria-label="Artwork mode">
+              <button type="button" aria-pressed={mode === 'final'} onClick={() => { setPaused(false); setMode('final'); }}>FINAL</button>
+              <button type="button" aria-pressed={mode === 'monument'} onClick={() => { setPaused(false); setMode('monument'); }}>MONUMENT</button>
+              <button type="button" aria-pressed={mode === 'optics'} onClick={() => { setPaused(false); setMode('optics'); }}>OPTICS</button>
+              <button type="button" aria-pressed={mode === 'horizon'} onClick={() => { setPaused(false); setMode('horizon'); }}>HORIZON</button>
+              <button type="button" aria-pressed={mode === 'loom'} onClick={() => { setPaused(false); setMode('loom'); }}>LOOM</button>
+              <button type="button" aria-pressed={mode === 'flow04'} onClick={() => { setPaused(false); setMode('flow04'); }}>FLOW 04</button>
+              <button type="button" aria-pressed={mode === 'flow'} onClick={() => { setPaused(false); setMode('flow'); }}>FLOW STUDY</button>
+              <button type="button" aria-pressed={mode === 'physical'} onClick={() => { setPaused(false); setMode('physical'); }}>RESONANCE</button>
+            </div>
+          </div>
+        </div>
       </section>
       <footer className="bottomline">
         <div className="playback-controls">

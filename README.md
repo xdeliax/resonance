@@ -30,6 +30,14 @@ Local tracking avoids network delays but uses laptop resources. Remote tracking 
 - MediaPipe: body or hand tracking.
 - Python + FastAPI + WebSocket: remote tracking and communication.
 
+## Resonance Study prototype
+Resonance Study uses an artistic modal surface, not a calibrated metal-plate simulation. Thirty square modes follow the fixed-edge eigenfunctions of an ideal tensioned membrane; six additional radial modes create closed rings and deliberately use a different boundary assumption. Each mode has an explicit resonant frequency. Peaks from the live Web Audio spectrum and a cached, five-sample-per-second song profile excite nearby frequencies. Damped mode amplitudes form a nodal field; grains with momentum collect around its quiet contours and scatter on rhythmic attacks. The song profile also remembers recurring timbral sections. The cover supplies all pigments through salience-aware palette roles, including small-area accent colors. Open **Resonance / Tune** on the canvas to inspect detected peaks, active modes, and palette roles.
+
+## Physical Plate experiment
+The optional **Physical Plate** mode uses the analytical vibration modes of a 30 cm square, simply supported Kirchhoff–Love thin plate. Its default material values approximate acrylic; they are illustrative, not measurements of an object. The plate's size, thickness, and damping change its resonance frequencies and which nodal structures respond to detected spectral peaks. Modes at the same driving frequency interfere as complex phasors; the visual field displays their time-averaged vibration energy. The strongest coupled partials lead the visible structure so a busy recording does not fill every nodal gap. Pattern shape is normalized separately from loudness, keeping quiet passages legible while loudness still controls visual intensity. Grains drift toward quiet regions and scatter on attacks. Grain dynamics, cover-derived pigments, the partial selection, and visual response timing are artistic mappings, not a calibrated simulation of sand on a real plate. This also differs from Figura's free-edge plate model.
+
+Open **Plate / Tune** to adjust size, thickness, damping, and audio influence, and to inspect detected peaks, active modes, and palette roles. Before audio plays, a labeled 108 Hz preview drive shows the mode at rest. The earlier **Resonance Study** remains selectable. An exact pre-experiment snapshot of the changed UI and renderer files is in `experiments/physical-plate-rollback/before.tar.gz`; no commit was made for this experiment.
+
 ## Evaluation
 Compare both versions using the same recorded movement, music and visual settings across repeated runs. Measure response delay, rendering smoothness and network traffic.
 
