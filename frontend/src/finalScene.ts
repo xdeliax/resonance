@@ -393,7 +393,8 @@ const grainVertex = /* glsl */ `
     vec2 uv = position.xy;
     float burstLift = clamp(position.z, 0.0, 1.5);
     vec4 tex = texture2D(uFieldTex, uv);
-    float mask = max(tex.a, clamp(burstLift * 0.85, 0.0, 0.75));
+    float radialKeep = 1.0 - smoothstep(0.26, 0.50, length(uv - 0.5));
+    float mask = clamp(tex.a + burstLift * 0.48 * radialKeep, 0.0, 1.0);
     float field = tex.r * tex.a;
 
     vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength);
@@ -864,6 +865,15 @@ export class FinalArtwork {
 
       if (nu < 0.04 || nu > 0.96) { nu = clamp(nu, 0.04, 0.96); vx *= -0.4; }
       if (nv < 0.04 || nv > 0.96) { nv = clamp(nv, 0.04, 0.96); vy *= -0.4; }
+      // Gently contain specks within circular creature envelope so none clump along square corners.
+      const cu = nu - 0.5;
+      const cv = nv - 0.5;
+      const cr = Math.hypot(cu, cv);
+      if (cr > 0.43) {
+        const pull = (cr - 0.43) * 1.4;
+        vx -= (cu / cr) * pull * dt;
+        vy -= (cv / cr) * pull * dt;
+      }
 
       // Spring Z lift smoothly back down to the surface ridges.
       vz = vz * zDamping - z * 10.5 * dt;
