@@ -7,7 +7,7 @@ test('ChromaSpringTracker normalizes sum(abs(amp)) = 1, anticipates 100ms ahead,
   try {
     const {
       CHROMA_MODES, ChromaSpringTracker, chladniMode,
-      evaluateChladniField, evaluateChladniGradient,
+      evaluateChladniField, evaluateChladniGradient, harmonicComplexity,
     } = await server.ssrLoadModule('/src/finalSkeleton.ts');
 
     assert.equal(CHROMA_MODES.length, 12);
@@ -54,6 +54,16 @@ test('ChromaSpringTracker normalizes sum(abs(amp)) = 1, anticipates 100ms ahead,
     const f = evaluateChladniField(amps, 0.3, 0.6);
     const [gx, gy] = evaluateChladniGradient(amps, 0.3, 0.6);
     assert.ok(Number.isFinite(f) && Number.isFinite(gx) && Number.isFinite(gy));
+
+    const pureTone = new Float32Array(12);
+    pureTone[0] = 1;
+    const richChord = new Float32Array(12);
+    richChord[0] = 0.25;
+    richChord[4] = 0.25;
+    richChord[7] = 0.25;
+    richChord[11] = 0.25;
+    assert.ok(harmonicComplexity(pureTone) < 0.05);
+    assert.ok(harmonicComplexity(richChord) > 0.5);
   } finally {
     await server.close();
   }

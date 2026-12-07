@@ -201,3 +201,16 @@ export class ChromaSpringTracker {
       .slice(0, limit);
   }
 }
+
+/** Normalized Shannon entropy in [0, 1] measuring harmonic complexity across the 12 chroma modes. */
+export function harmonicComplexity(amps: ArrayLike<number>): number {
+  let sum = 0;
+  for (let k = 0; k < 12; k += 1) sum += Math.max(0, amps[k] ?? 0);
+  if (sum < 1e-6) return 0;
+  let entropy = 0;
+  for (let k = 0; k < 12; k += 1) {
+    const p = Math.max(0, amps[k] ?? 0) / sum;
+    if (p > 1e-5) entropy -= p * Math.log(p);
+  }
+  return clamp(entropy / Math.log(12), 0, 1);
+}

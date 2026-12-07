@@ -3,7 +3,13 @@ import type { AudioAnalysis } from './analysis';
 import type { AudioFeatures } from './audio';
 import type { ArtworkSettings } from './artwork';
 import type { CoverVisualProfile } from './coverProfile';
-import { CHROMA_MODES, ChromaSpringTracker, evaluateChladniField, evaluateChladniGradient } from './finalSkeleton';
+import {
+  CHROMA_MODES,
+  ChromaSpringTracker,
+  evaluateChladniField,
+  evaluateChladniGradient,
+  harmonicComplexity,
+} from './finalSkeleton';
 import { chooseMaterialPalette, type MaterialPalette } from './materialPalette';
 import { sectionAt, signatureFromAnalysis, type SongSignature } from './songSignature';
 
@@ -207,7 +213,9 @@ const bodyFragment = /* glsl */ `
   uniform float uFlowTime;
   uniform float uEnergy;
   uniform float uBrightness;
-  uniform float uIridescence;
+  uniform float uLoudnessScale;
+  uniform float uBandDensity;
+  uniform float uKeyHue;
   uniform vec2 uLensPos;
   uniform float uLensActive;
   uniform float uResolution;
@@ -219,8 +227,34 @@ const bodyFragment = /* glsl */ `
 
   ${skeletonGlsl}
 
-  vec3 thinFilmSpectrum(float t) {
-    return 0.5 + 0.5 * cos(6.2831853 * (t + vec3(0.0, 0.33, 0.67)));
+  vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+  }
+
+  // Amplitude-driven thin-film interference constrained to a ~120 deg hue slice around key hue.
+  vec3 evalAmplitudeIridescence(float amp, float keyHue, float loudnessScale, float bandDensity, float fresnel) {
+    float thickness = 0.14 + amp * loudnessScale;
+    float phase = thickness * bandDensity;
+    vec3 rawCos = 0.5 + 0.5 * cos(6.2831853 * (phase + vec3(0.0, 0.33, 0.67)));
+
+    // Keep contour intensity rings from thin-film interference; clamp hue strictly to keyHue +/- 60 deg.
+    float hueOffset = sin(6.2831853 * (phase + 0.10)) * (60.0 / 360.0);
+    float limitedHue = fract(keyHue + hueOffset);
+    float ringWave = dot(rawCos, vec3(0.32, 0.48, 0.20));
+    float ringCrest = pow(clamp(ringWave, 0.0, 1.0), 1.35);
+
+    // Quiet moments stay almost colorless silver sheen; loud moments gain saturation and rings.
+    float sat = clamp((loudnessScale - 0.24) * 0.52, 0.04, 0.72);
+    vec3 silverSheen = vec3(0.76, 0.79, 0.84) * ringCrest;
+    vec3 hueBand = hsv2rgb(vec3(limitedHue, sat, 0.42 + 0.58 * ringCrest));
+    vec3 filmCol = mix(silverSheen, hueBand, smoothstep(0.30, 0.88, loudnessScale));
+
+    // Zero film on nodal lines (amp ~ 0), growing smoothly outward into lobes without covering surface.
+    float ampGate = smoothstep(0.055, 0.24, amp);
+    float intensity = ampGate * (0.06 + 0.36 * smoothstep(0.20, 1.40, loudnessScale)) * (0.30 + 0.70 * fresnel);
+    return filmCol * intensity;
   }
 
   // Crisp Flow-Study ink color using tight 4+1 palette with zero muddy airbrushing.
@@ -288,7 +322,8 @@ const bodyFragment = /* glsl */ `
     float lineWidth = mix(0.0032, 0.0135, clamp(uEnergy, 0.0, 1.0));
     float fw = max(fwidth(sd), 0.0012);
     float line = (1.0 - smoothstep(lineWidth, lineWidth + fw * 1.6, sd)) * regionMask * vBodyMask;
-    vec3 lineCol = mix(uNextPalette[0] * 0.5, uNextPalette[3], 0.35 + 0.45 * uBrightness);
+    // Nodal lines render restrained near-black / silver hairline (never purple/rainbow).
+    vec3 lineCol = mix(uNextPalette[0] * 0.42, vec3(0.74, 0.77, 0.82), 0.20 + 0.36 * uBrightness);
     skin = mix(skin, lineCol, line * (0.45 + 0.50 * uEnergy));
 
     float tooth = noise(vUv * (220.0 + uBrightness * 260.0));
@@ -299,9 +334,9 @@ const bodyFragment = /* glsl */ `
     vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.45);
     skin += rimTint * fresnel * (0.28 + 0.25 * uEnergy);
 
-    float ridgeCatch = clamp(crease * 0.85 + line * 0.9, 0.0, 1.0) * (0.35 + 0.65 * fresnel);
-    vec3 oilGlint = thinFilmSpectrum(fresnel * 1.7 + sd * 3.5 + uBrightness * 0.4);
-    skin += oilGlint * uIridescence * ridgeCatch;
+    // Amplitude-driven contour rings growing outward from nodal creases inside song's key hue slice.
+    float amp = abs(field);
+    skin += evalAmplitudeIridescence(amp, uKeyHue, uLoudnessScale, uBandDensity, fresnel);
 
     vec3 finalCol = skin;
 
@@ -411,6 +446,16 @@ function makePaletteSlots(palette: MaterialPalette, rotation = 0): THREE.Color[]
   return [darkBase, p0, p1, light, accent];
 }
 
+function extractKeyHue(palette: MaterialPalette): number {
+  const hsl = { h: 0, s: 0, l: 0 };
+  new THREE.Color(palette.primary).getHSL(hsl);
+  if (hsl.s >= 0.12) return hsl.h;
+  new THREE.Color(palette.accent).getHSL(hsl);
+  if (hsl.s >= 0.12) return hsl.h;
+  new THREE.Color(palette.secondary).getHSL(hsl);
+  return hsl.h;
+}
+
 /**
  * Mode: FINAL — One Fused Living Organism.
  * Monument sculptural 3D body & breathing spring + 12-note Chladni skeleton
@@ -471,6 +516,8 @@ export class FinalArtwork {
   private energy = 0;
   private brightness = 0.25;
   private iridescence = 0;
+  private loudnessScale = 0.16;
+  private keyHue = 0.55;
   private grainScatter = 0;
   private lastSectionStart = -1;
   private lastOnset = 0;
@@ -493,6 +540,7 @@ export class FinalArtwork {
   constructor(private host: HTMLElement, profile: CoverVisualProfile, settings: ArtworkSettings) {
     this.settings = { ...settings };
     this.palette = chooseMaterialPalette(profile);
+    this.keyHue = extractKeyHue(this.palette);
     this.prevPaletteSlots = makePaletteSlots(this.palette, 0);
     this.nextPaletteSlots = makePaletteSlots(this.palette, 0);
 
@@ -556,7 +604,9 @@ export class FinalArtwork {
         uTime: { value: 0 },
         uEnergy: { value: 0 },
         uBrightness: { value: 0.25 },
-        uIridescence: { value: 0 },
+        uLoudnessScale: { value: 0.16 },
+        uBandDensity: { value: 2.4 },
+        uKeyHue: { value: this.keyHue },
         uPrevPalette: { value: this.prevPaletteSlots },
         uNextPalette: { value: this.nextPaletteSlots },
         uTransitionProgress: { value: 1 },
@@ -961,6 +1011,10 @@ export class FinalArtwork {
     bu.uBreathScale.value = this.breathScalePos;
     bu.uEnergy.value = this.energy;
 
+    const targetLoudness = 0.16 + this.energy * 1.25 + this.iridescence * 1.15;
+    this.loudnessScale += (targetLoudness - this.loudnessScale) * (1 - Math.exp(-dt * 12.0));
+    const bandDensity = 1.6 + harmonicComplexity(this.tracker.amps) * 2.8;
+
     const mu = this.bodyMaterial.uniforms;
     mu.uBreathScale.value = this.breathScalePos;
     mu.uSwellStrength.value = swellStrength;
@@ -968,7 +1022,9 @@ export class FinalArtwork {
     mu.uTime.value = this.elapsed;
     mu.uEnergy.value = this.energy;
     mu.uBrightness.value = this.brightness;
-    mu.uIridescence.value = this.iridescence;
+    mu.uLoudnessScale.value = this.loudnessScale;
+    mu.uBandDensity.value = bandDensity;
+    mu.uKeyHue.value = this.keyHue;
     mu.uTransitionProgress.value = this.transitionProgress;
     mu.uLensActive.value = this.lensActive;
 
