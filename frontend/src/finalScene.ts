@@ -295,10 +295,14 @@ const bodyPosGlsl = /* glsl */ `
     float waveA = sin(ang * 2.0 + timeVal * 0.44) * cos(ang * 3.0 - timeVal * 0.31);
     float waveB = sin(ang * 5.0 - timeVal * 0.37 + 1.4) * 0.45;
     float rimTaper = smoothstep(0.20, 0.86, r) * mask * easeI;
-    // Step 2: Morph and bass mass are multiplied by I; restrained max expansion keeps shape cohesive.
-    float radialMorph = 1.0 + rimTaper * (waveA * 0.026 + waveB * 0.011 + bassMass * 0.018 + clamp(tex.r, -1.0, 1.0) * 0.012);
+    // Step 2: Cap radial morph strictly at baseline proportions so it never swells past original silhouette.
+    float radialMorph = clamp(
+      1.0 + rimTaper * (waveA * 0.018 + waveB * 0.008 + bassMass * 0.010 + clamp(tex.r, -1.0, 1.0) * 0.008),
+      0.97,
+      1.018
+    );
 
-    float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * 0.54;
+    float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * 0.52;
     float drapeFold = sin(p.x * 2.4 - p.y * 1.8 + 0.6) * 0.13 * mask * easeI;
     float creaseIndent = (1.0 - smoothstep(0.0, 0.065, abs(field))) * 0.075 * mask;
 
@@ -959,11 +963,15 @@ export class FinalArtwork {
         const drape = Math.sin(x * 2.4 - y * 1.8 + 0.6) * 0.13 * mask * easeI;
         const waveA = Math.sin(angle * 2 + this.elapsed * 0.44) * Math.cos(angle * 3 - this.elapsed * 0.31);
         const waveB = Math.sin(angle * 5 - this.elapsed * 0.37 + 1.4) * 0.45;
-        const morph = 1 + smoothstepJS(0.20, 0.86, r) * mask * easeI * (waveA * 0.026 + waveB * 0.011 + this.bassMass * 0.018);
+        const morph = clamp(
+          1 + smoothstepJS(0.20, 0.86, r) * mask * easeI * (waveA * 0.018 + waveB * 0.008 + this.bassMass * 0.010),
+          0.97,
+          1.018,
+        );
         this.hoverPoint.set(
           (x * 1.48 + Math.sin(y * 2.2 + drape * 1.8) * 0.07 * mask * easeI) * morph * breath,
           ((y * 1.54 + Math.cos(x * 2 - drape * 1.5) * 0.05 * mask * easeI) * morph + 0.03 * easeI) * breath,
-          (Math.cos(Math.min(r * 1.12, Math.PI * 0.5)) * 0.54 + drape) * zScale * breath,
+          (Math.cos(Math.min(r * 1.12, Math.PI * 0.5)) * 0.52 + drape) * zScale * breath,
         ).project(this.camera);
         this.hoverOutline[i].set((this.hoverPoint.x + 1) * 0.5 * w, (this.hoverPoint.y + 1) * 0.5 * h);
       }
@@ -1524,7 +1532,7 @@ export class FinalArtwork {
     const omegaBreath = 11.0;
     const breathAcc = -omegaBreath * omegaBreath * (this.breathScalePos - this.breathTarget) - 2 * omegaBreath * this.breathScaleVel;
     this.breathScaleVel += breathAcc * dt;
-    this.breathScalePos = clamp(this.breathScalePos + this.breathScaleVel * dt, 0.975, 1.028);
+    this.breathScalePos = clamp(this.breathScalePos + this.breathScaleVel * dt, 0.985, 1.015);
 
     // 6. Low-end mass & brightness.
     const targetBass = playing && features ? clamp(features.bass * Math.min(1.3, influence)) : 0.14;
@@ -1627,11 +1635,11 @@ export class FinalArtwork {
     gu.uBrightness.value = this.brightness;
     gu.uEnergy.value = this.energy;
 
-    // Step 2: Top-down perpendicular plate view at I=0, gently tilting into 3/4 view as I rises with restrained expansion.
+    // Step 2: Top-down perpendicular plate view at I=0, tilting into baseline 3/4 view without zooming closer.
     const tiltGain = easeI * this.tunables.cameraTiltRange;
     const orbitAngle = Math.sin(this.elapsed * 0.16) * 0.18 * tiltGain;
     const camY = -0.10 + (-0.20 + Math.cos(this.elapsed * 0.12) * 0.10) * tiltGain;
-    const camDist = 5.20 - 0.07 * easeI - this.energy * 0.06 * easeI;
+    const camDist = 5.20;
     this.camera.position.set(Math.sin(orbitAngle) * camDist, camY, Math.cos(orbitAngle) * camDist);
     this.camera.lookAt(0, -0.10, 0);
     this.updateLensHover(dt);
