@@ -39,7 +39,7 @@ const backdropVertex = /* glsl */ `
 `;
 
 const backdropFragment = /* glsl */ `
-  uniform vec3 uRoomColor;
+  uniform vec3 uNextPalette[5];
   uniform vec3 uOuterBg;
   uniform float uAspect;
   uniform float uBreathScale;
@@ -58,24 +58,28 @@ const backdropFragment = /* glsl */ `
     vec2 d = (vUv - center) * vec2(uAspect, 1.0);
     float dist = length(d);
 
-    // Subdued velvet theater wash (~20-35% darker/softer so creature remains hero and edges never read as cutouts).
-    float innerGlow = exp(-dist * dist * 3.8) * (0.68 + 0.38 * uEnergy);
-    float midWash = exp(-dist * dist * 1.10) * (0.36 + 0.22 * uEnergy);
+    // Song-tinted room glow: brightest right behind the creature, fading smoothly into outer #04070b corners.
+    vec3 roomTint = mix(uNextPalette[1], uNextPalette[4], 0.22);
+    float lum = max(0.08, dot(roomTint, vec3(0.299, 0.587, 0.114)));
+    vec3 normTint = roomTint / lum;
+
+    float innerGlow = exp(-dist * dist * 4.2) * (0.16 + 0.14 * uEnergy);
+    float midWash = exp(-dist * dist * 1.15) * (0.10 + 0.08 * uEnergy);
 
     // Protect lower-left text cluster contrast so white NOW PLAYING + title remain crisp on every song.
     float llMask = smoothstep(0.10, 0.95, clamp(1.0 - vUv.x * 1.25, 0.0, 1.0) * clamp(1.0 - vUv.y * 1.35, 0.0, 1.0));
-    float contrastGuard = 1.0 - llMask * 0.62;
+    float contrastGuard = 1.0 - llMask * 0.58;
 
-    vec3 col = uOuterBg + uRoomColor * (innerGlow + midWash) * contrastGuard;
+    vec3 col = uOuterBg + normTint * (innerGlow + midWash) * contrastGuard;
 
     // Subtle soft atmospheric shadow right below the hovering creature.
     float shadowScale = 1.0 - (uBreathScale - 1.0) * 2.5;
     vec2 sPos = vec2(d.x / (0.28 * shadowScale), (d.y + 0.24) / 0.09);
     float contactShadow = exp(-dot(sPos, sPos) * 2.4);
-    col *= (1.0 - contactShadow * 0.48);
+    col *= (1.0 - contactShadow * 0.45);
 
     // Full-frame film grain pass over the dark room backdrop.
-    col += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.015;
+    col += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.016;
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -635,7 +639,7 @@ export class FinalArtwork {
       vertexShader: backdropVertex,
       fragmentShader: backdropFragment,
       uniforms: {
-        uRoomColor: { value: this.colorEngine.roomColor.clone() },
+        uNextPalette: { value: this.colorEngine.nextInkSlots.map((c) => c.clone()) },
         uOuterBg: { value: new THREE.Color(VOID_OUTER_HEX) },
         uAspect: { value: 1.6 },
         uBreathScale: { value: 1.0 },
@@ -819,11 +823,12 @@ export class FinalArtwork {
     this.grainGridDirty = true;
     const prevUniforms = this.bodyMaterial.uniforms.uPrevPalette.value as THREE.Color[];
     const nextUniforms = this.bodyMaterial.uniforms.uNextPalette.value as THREE.Color[];
+    const bgUniforms = this.backdropMaterial.uniforms.uNextPalette.value as THREE.Color[];
     for (let i = 0; i < 5; i += 1) {
       prevUniforms[i].copy(this.colorEngine.prevInkSlots[i]);
       nextUniforms[i].copy(this.colorEngine.nextInkSlots[i]);
+      bgUniforms[i].copy(this.colorEngine.nextInkSlots[i]);
     }
-    (this.backdropMaterial.uniforms.uRoomColor.value as THREE.Color).copy(this.colorEngine.roomColor);
   }
 
   private bpmAt(time: number): number {
@@ -1200,7 +1205,10 @@ export class FinalArtwork {
     const swellStrength = (0.14 + this.bassMass * 0.22 + this.energy * 0.16) * (0.45 + this.settings.flowStrength * 0.55);
 
     const bu = this.backdropMaterial.uniforms;
-    (bu.uRoomColor.value as THREE.Color).copy(this.colorEngine.roomColor);
+    const bgUniforms = bu.uNextPalette.value as THREE.Color[];
+    for (let i = 0; i < 5; i += 1) {
+      bgUniforms[i].copy(this.colorEngine.nextInkSlots[i]);
+    }
     bu.uBreathScale.value = this.breathScalePos;
     bu.uEnergy.value = this.energy;
 

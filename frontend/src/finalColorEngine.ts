@@ -87,22 +87,6 @@ export function buildClusterSlots(
   const light = new THREE.Color(palette.light);
   const accent = new THREE.Color(palette.accent);
 
-  // Subtle cluster character shaping: higher energy boosts warmth/sat; quiet clusters deepen softly.
-  if (section) {
-    const eDelta = section.energy - 0.45;
-    const hsl = { h: 0, s: 0, l: 0 };
-    p0.getHSL(hsl);
-    // Optional gentle circle-of-fifths key inflection when song shifts key confidently.
-    const keyPull = section.toneConfidence > 0.48
-      ? shortestHueDelta(hsl.h, hueFromToneAngle(section.toneAngle)) * 0.12
-      : 0;
-    p0.setHSL(
-      wrapUnitHue(hsl.h + keyPull),
-      clamp(hsl.s + eDelta * 0.12, 0.08, 0.96),
-      clamp(hsl.l + eDelta * 0.08, 0.14, 0.72),
-    );
-  }
-
   const primaryHsl = { h: 0, s: 0, l: 0 };
   p0.getHSL(primaryHsl);
   let resolvedKeyHue = primaryHsl.h;
