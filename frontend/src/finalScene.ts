@@ -22,6 +22,10 @@ const GRAIN_COUNT = 6000;
 const MAX_PIXEL_RATIO = 1.25;
 const LENS_RADIUS = 0.19;
 const clamp = (v: number, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
+const smoothstepJS = (e0: number, e1: number, x: number) => {
+  const t = clamp((x - e0) / Math.max(1e-5, e1 - e0));
+  return t * t * (3 - 2 * t);
+};
 
 const backdropVertex = /* glsl */ `
   varying vec2 vUv;
@@ -233,28 +237,31 @@ const bodyFragment = /* glsl */ `
     return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
   }
 
-  // Amplitude-driven thin-film interference constrained to a ~120 deg hue slice around key hue.
-  vec3 evalAmplitudeIridescence(float amp, float keyHue, float loudnessScale, float bandDensity, float fresnel) {
-    float thickness = 0.14 + amp * loudnessScale;
+  // Amplitude-driven thin-film contour bands constrained to ~120 deg hue slice around key hue.
+  // Preserves ink saturation underneath (zero milky veil) and steps sharply outward from ridges.
+  vec3 applyAmplitudeContourBands(vec3 skin, float amp, float keyHue, float loudnessScale, float bandDensity, float fresnel) {
+    float thickness = 0.10 + amp * loudnessScale;
     float phase = thickness * bandDensity;
     vec3 rawCos = 0.5 + 0.5 * cos(6.2831853 * (phase + vec3(0.0, 0.33, 0.67)));
 
-    // Keep contour intensity rings from thin-film interference; clamp hue strictly to keyHue +/- 60 deg.
+    // Crisp stepped interference crest with dark valleys between contour rings.
+    float ringWave = dot(rawCos, vec3(0.32, 0.48, 0.20));
+    float band = smoothstep(0.54, 0.86, ringWave);
+
+    // Strictly clamp hue sweep to keyHue +/- 60 deg with rich saturation (zero pale white wash).
     float hueOffset = sin(6.2831853 * (phase + 0.10)) * (60.0 / 360.0);
     float limitedHue = fract(keyHue + hueOffset);
-    float ringWave = dot(rawCos, vec3(0.32, 0.48, 0.20));
-    float ringCrest = pow(clamp(ringWave, 0.0, 1.0), 1.35);
+    float sat = clamp(0.48 + loudnessScale * 0.34, 0.40, 0.94);
+    vec3 hueBand = hsv2rgb(vec3(limitedHue, sat, 0.90));
 
-    // Quiet moments stay almost colorless silver sheen; loud moments gain saturation and rings.
-    float sat = clamp((loudnessScale - 0.24) * 0.52, 0.04, 0.72);
-    vec3 silverSheen = vec3(0.76, 0.79, 0.84) * ringCrest;
-    vec3 hueBand = hsv2rgb(vec3(limitedHue, sat, 0.42 + 0.58 * ringCrest));
-    vec3 filmCol = mix(silverSheen, hueBand, smoothstep(0.30, 0.88, loudnessScale));
+    // Quiet moments: nearly zero film; loud moments / hits: sharp contour bands radiating out of ridges.
+    float ampGate = smoothstep(0.055, 0.22, amp);
+    float loudGate = smoothstep(0.26, 1.05, loudnessScale);
+    float bandStrength = ampGate * loudGate * (0.38 + 0.62 * fresnel);
 
-    // Zero film on nodal lines (amp ~ 0), growing smoothly outward into lobes without covering surface.
-    float ampGate = smoothstep(0.055, 0.24, amp);
-    float intensity = ampGate * (0.06 + 0.36 * smoothstep(0.20, 1.40, loudnessScale)) * (0.30 + 0.70 * fresnel);
-    return filmCol * intensity;
+    // Subtle dark trough between bands protects ink saturation; bright crest steps cleanly onto lobe.
+    vec3 sculpted = skin * (1.0 - (1.0 - band) * bandStrength * 0.18);
+    return sculpted + hueBand * (band * bandStrength * 0.48);
   }
 
   // Crisp Flow-Study ink color using tight 4+1 palette with zero muddy airbrushing.
@@ -265,17 +272,18 @@ const bodyFragment = /* glsl */ `
 
     vec3 col = pal[0];
 
-    float swell = smoothstep(0.14, 0.30, abs(field));
-    float band1 = smoothstep(0.46, 0.50, m1 * 0.65 + swell * 0.35);
+    // Wider petal containment keeps dandelion/maple starbursts lush even in darker frames.
+    float swell = smoothstep(0.08, 0.25, abs(field));
+    float band1 = smoothstep(0.42, 0.47, m1 * 0.62 + swell * 0.38);
     col = mix(col, pal[1], band1 * 0.92);
 
-    float band2 = smoothstep(0.56, 0.60, m2 * 0.72 + swell * 0.28);
+    float band2 = smoothstep(0.54, 0.59, m2 * 0.70 + swell * 0.30);
     col = mix(col, pal[2], band2 * 0.92);
 
-    float bandLight = smoothstep(0.70, 0.74, m1 * 0.5 + swell * 0.52);
-    col = mix(col, pal[3], bandLight * 0.72);
+    float bandLight = smoothstep(0.69, 0.74, m1 * 0.50 + swell * 0.50);
+    col = mix(col, pal[3], bandLight * 0.68);
 
-    float accentSeam = smoothstep(0.64, 0.67, m2) * (1.0 - smoothstep(0.72, 0.75, m2)) * swell;
+    float accentSeam = smoothstep(0.63, 0.67, m2) * (1.0 - smoothstep(0.72, 0.76, m2)) * swell;
     col = mix(col, pal[4], accentSeam * 0.95);
 
     return col;
@@ -298,8 +306,8 @@ const bodyFragment = /* glsl */ `
     float field = fieldRaw * vBodyMask;
     float sd = abs(fieldRaw) / max(gradMag, 0.22);
 
-    float crease = 1.0 - smoothstep(0.0, 0.032, sd);
-    vec3 N = normalize(vNormal + vec3(gradDir * (fieldRaw >= 0.0 ? 1.0 : -1.0), 0.0) * crease * 0.42);
+    float crease = 1.0 - smoothstep(0.0, 0.022, sd);
+    vec3 N = normalize(vNormal + vec3(gradDir * (fieldRaw >= 0.0 ? 1.0 : -1.0), 0.0) * crease * 0.38);
     vec3 V = normalize(cameraPosition - vWorldPos);
 
     vec3 keyLight = normalize(vec3(0.54, 0.68, 0.82));
@@ -316,27 +324,33 @@ const bodyFragment = /* glsl */ `
       : (uTransitionProgress <= 0.001 ? 0.0 : (1.0 - smoothstep(waveFront - 0.015, waveFront + 0.012, sd + frontJitter)));
     vec3 skin = mix(prevSkin, nextSkin, transitionMask);
 
-    skin *= (1.0 - crease * 0.42);
+    skin *= (1.0 - crease * 0.34);
 
+    // Thinner, sharper ridges tinted subtly from song palette so ink stays the star.
     float regionMask = smoothstep(0.53, 0.68, fbm(vUv * 1.85 + vec2(uTime * 0.03, -uTime * 0.025)));
-    float lineWidth = mix(0.0032, 0.0135, clamp(uEnergy, 0.0, 1.0));
-    float fw = max(fwidth(sd), 0.0012);
-    float line = (1.0 - smoothstep(lineWidth, lineWidth + fw * 1.6, sd)) * regionMask * vBodyMask;
-    // Nodal lines render restrained near-black / silver hairline (never purple/rainbow).
-    vec3 lineCol = mix(uNextPalette[0] * 0.42, vec3(0.74, 0.77, 0.82), 0.20 + 0.36 * uBrightness);
-    skin = mix(skin, lineCol, line * (0.45 + 0.50 * uEnergy));
+    float lineWidth = mix(0.0018, 0.0052, clamp(uEnergy, 0.0, 1.0));
+    float fw = max(fwidth(sd), 0.0011);
+    float line = (1.0 - smoothstep(lineWidth, lineWidth + fw * 1.5, sd)) * regionMask * vBodyMask;
+    vec3 ridgePaletteTint = mix(uNextPalette[1], uNextPalette[3], 0.52);
+    vec3 lineCol = mix(uNextPalette[0] * 0.48, ridgePaletteTint, 0.34 + 0.38 * uBrightness);
+    skin = mix(skin, lineCol, line * (0.36 + 0.36 * uEnergy));
 
     float tooth = noise(vUv * (220.0 + uBrightness * 260.0));
-    float sharpSpec = pow(max(0.0001, diff), 3.0 + uBrightness * 14.0);
-    skin *= (0.22 + 0.86 * pow(max(0.0001, diff), 1.25)) * (0.93 + (tooth - 0.5) * (0.09 + 0.20 * uBrightness));
-    skin += uNextPalette[3] * sharpSpec * (0.06 + 0.16 * uBrightness);
+    float sharpSpec = pow(max(0.0001, diff), 3.4 + uBrightness * 14.0);
+    skin *= (0.28 + 0.72 * pow(max(0.0001, diff), 1.25)) * (0.94 + (tooth - 0.5) * (0.08 + 0.16 * uBrightness));
+    skin += uNextPalette[3] * sharpSpec * (0.04 + 0.10 * uBrightness);
 
-    vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.45);
-    skin += rimTint * fresnel * (0.28 + 0.25 * uEnergy);
+    // Faint warm/palette rim catch along silhouette edge.
+    vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.50);
+    skin += rimTint * fresnel * (0.22 + 0.18 * uEnergy);
 
-    // Amplitude-driven contour rings growing outward from nodal creases inside song's key hue slice.
+    // Sharp amplitude-driven contour bands stepping outward from ridges.
     float amp = abs(field);
-    skin += evalAmplitudeIridescence(amp, uKeyHue, uLoudnessScale, uBandDensity, fresnel);
+    skin = applyAmplitudeContourBands(skin, amp, uKeyHue, uLoudnessScale, uBandDensity, fresnel);
+
+    // Filmic soft-shoulder cap prevents loud/bright moments from blowing out into milky eggshell.
+    float maxCh = max(skin.r, max(skin.g, skin.b));
+    skin /= (0.94 + maxCh * 0.24);
 
     vec3 finalCol = skin;
 
@@ -393,23 +407,31 @@ const grainVertex = /* glsl */ `
     vec2 uv = position.xy;
     float burstLift = clamp(position.z, 0.0, 1.5);
     vec4 tex = texture2D(uFieldTex, uv);
-    float radialKeep = 1.0 - smoothstep(0.26, 0.50, length(uv - 0.5));
-    float mask = clamp(tex.a + burstLift * 0.48 * radialKeep, 0.0, 1.0);
     float field = tex.r * tex.a;
 
+    // Organic waisted body distance so halo spores drift around the creature contour, never a square frame.
+    vec2 bp = uv * 2.0 - 1.0;
+    float waist = 1.0 + 0.22 * sin(bp.y * 2.6 + 0.55) - 0.14 * bp.y;
+    vec2 bq = vec2(bp.x / waist + 0.09 * sin(bp.y * 1.9 - 0.4), bp.y * 0.92 - 0.06 * bp.x);
+    float bodyDist = length(bq);
+
+    // Full opacity inside creature silhouette, soft exponential/smooth fade in surrounding spore halo.
+    float haloAlpha = 1.0 - smoothstep(0.68, 0.98, bodyDist);
+    float mask = clamp(max(tex.a, haloAlpha * (0.45 + 0.45 * burstLift)), 0.0, 1.0) * haloAlpha;
+
     vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength);
-    bodyPos.z += 0.015 + burstLift * 0.34;
-    bodyPos.xy += (uv - 0.5) * (burstLift * 0.14);
+    bodyPos.z += 0.015 + burstLift * 0.28;
+    bodyPos.xy += bq * (burstLift * 0.06);
 
     vec4 mvPos = modelViewMatrix * vec4(bodyPos, 1.0);
-    float nearNode = 1.0 - smoothstep(0.02, 0.36, abs(field));
-    float liftGlow = clamp(burstLift * 1.35, 0.0, 0.58);
-    vAlpha = mask * clamp((0.26 + 0.58 * nearNode + 0.22 * uEnergy + liftGlow) * (0.52 + 0.48 * uBrightness + liftGlow * 0.45), 0.14, 0.98);
+    float nearNode = 1.0 - smoothstep(0.02, 0.34, abs(field));
+    float liftGlow = clamp(burstLift * 1.15, 0.0, 0.52);
+    vAlpha = mask * clamp((0.24 + 0.54 * nearNode + 0.20 * uEnergy + liftGlow) * (0.50 + 0.45 * uBrightness + liftGlow * 0.40), 0.10, 0.95);
     vPigment = aPigment;
     vSeed = aSeed.x;
 
     gl_Position = projectionMatrix * mvPos;
-    gl_PointSize = clamp((1.0 + aSeed.z * 1.4 + burstLift * 1.25) * (uPixels / 820.0) * (3.8 / max(1.5, -mvPos.z)), 0.9, 4.2);
+    gl_PointSize = clamp((0.95 + aSeed.z * 1.35 + burstLift * 1.10) * (uPixels / 820.0) * (3.8 / max(1.5, -mvPos.z)), 0.85, 3.8);
   }
 `;
 
@@ -784,9 +806,11 @@ export class FinalArtwork {
 
   private stepGrains(dt: number) {
     this.rebuildGrainGridIfNeeded();
-    const damping = Math.exp(-dt * (3.1 + (1 - this.energy) * 1.4));
-    const zDamping = Math.exp(-dt * 4.2);
-    const attract = 0.056 * (0.68 + 0.60 * this.energy);
+    const damping = Math.exp(-dt * (3.0 + (1 - this.energy) * 1.4));
+    const zDamping = Math.exp(-dt * 4.0);
+    // Active beats gather spores tightly back to nodal ridges; quiet parts relax tether so spores drift off gently.
+    const audioWake = 0.25 + 0.75 * smoothstepJS(0.08, 0.45, this.energy + this.iridescence);
+    const attract = 0.054 * (0.45 + 0.65 * this.energy) * audioWake;
     const N = GRAIN_GRID_RES;
     const maxIdx = N - 1;
     const grid = this.grainFieldGrid;
@@ -796,14 +820,41 @@ export class FinalArtwork {
     for (let i = 0; i < GRAIN_COUNT; i += 1) {
       const o3 = i * 3;
       const o2 = i * 2;
-      const u = this.grainUv[o3];
-      const v = this.grainUv[o3 + 1];
+      let u = this.grainUv[o3];
+      let v = this.grainUv[o3 + 1];
       let z = this.grainUv[o3 + 2];
       let vz = this.grainVelZ[i];
 
+      // Organic creature contour distance matching shader evalBodyMask waisted profile.
+      const bpx = u * 2 - 1;
+      const bpy = v * 2 - 1;
+      const waist = 1.0 + 0.22 * Math.sin(bpy * 2.6 + 0.55) - 0.14 * bpy;
+      const qx = bpx / waist + 0.09 * Math.sin(bpy * 1.9 - 0.4);
+      const qy = bpy * 0.92 - 0.06 * bpx;
+      const bodyDist = Math.hypot(qx, qy);
+
+      const s0 = this.grainSeed[o3];
+      const s1 = this.grainSeed[o3 + 1];
+      const s2 = this.grainSeed[o3 + 2];
+
+      let vx = this.grainVel[o2];
+      let vy = this.grainVel[o2 + 1];
+
+      // Re-seed spores that drifted past the outer halo & faded out back onto the creature's interior.
+      if (bodyDist > 0.99 || u < 0.02 || u > 0.98 || v < 0.02 || v > 0.98) {
+        const ang = s0 * 6.28318 + this.elapsed * 1.7 + i * 0.013;
+        const rad = Math.sqrt(s1) * 0.30;
+        u = 0.5 + Math.cos(ang) * rad;
+        v = 0.5 + Math.sin(ang) * rad;
+        vx = 0;
+        vy = 0;
+        vz = 0;
+        z = 0;
+      }
+
       // Bilinear lookup into 64x64 cached CPU Chladni grid (~30x faster than per-grain 12-mode trig).
-      const gxCoord = u * maxIdx;
-      const gyCoord = v * maxIdx;
+      const gxCoord = clamp(u, 0, 1) * maxIdx;
+      const gyCoord = clamp(v, 0, 1) * maxIdx;
       const x0 = Math.min(maxIdx - 1, Math.max(0, gxCoord | 0));
       const y0 = Math.min(maxIdx - 1, Math.max(0, gyCoord | 0));
       const tx = gxCoord - x0;
@@ -825,59 +876,46 @@ export class FinalArtwork {
       const gx = grid[i00 + 1] * w00 + grid[i10 + 1] * w10 + grid[i01 + 1] * w01 + grid[i11 + 1] * w11;
       const gy = grid[i00 + 2] * w00 + grid[i10 + 2] * w10 + grid[i01 + 2] * w01 + grid[i11 + 2] * w11;
 
-      const s0 = this.grainSeed[o3];
-      const s1 = this.grainSeed[o3 + 1];
-      const s2 = this.grainSeed[o3 + 2];
-
-      let vx = this.grainVel[o2];
-      let vy = this.grainVel[o2 + 1];
-
-      // Onset burst: particles erupt outward off nodal lines & body rim, lifting off the surface.
+      // Onset burst: spores shed outward off nodal lines & creature perimeter, lifting into halo.
       if (burst > 0.01) {
         const gLen = Math.hypot(gx, gy);
         const nx = gLen > 0.01 ? gx / gLen : Math.cos(s0 * 62.83);
         const ny = gLen > 0.01 ? gy / gLen : Math.sin(s0 * 62.83);
         const side = s1 > 0.5 ? 1 : -1;
-        const dx = u - 0.5;
-        const dy = v - 0.5;
-        const rLen = Math.max(0.08, Math.hypot(dx, dy));
-        const rx = dx / rLen;
-        const ry = dy / rLen;
+        const rLen = Math.max(0.08, bodyDist);
+        const rx = qx / rLen;
+        const ry = qy / rLen;
         const scatterAng = s0 * 62.83 + this.elapsed * 7.1;
 
-        const kick = (0.45 + s2 * 0.95) * burst * 0.36;
-        vx += (nx * side * 0.58 + rx * 0.26 + Math.cos(scatterAng) * 0.24) * kick;
-        vy += (ny * side * 0.58 + ry * 0.26 + Math.sin(scatterAng) * 0.24) * kick;
-        vz += (0.38 + s2 * 0.72) * burst * 1.15;
+        const kick = (0.45 + s2 * 0.90) * burst * 0.34;
+        vx += (nx * side * 0.54 + rx * 0.28 + Math.cos(scatterAng) * 0.22) * kick;
+        vy += (ny * side * 0.54 + ry * 0.28 + Math.sin(scatterAng) * 0.22) * kick;
+        vz += (0.35 + s2 * 0.65) * burst * 1.05;
       }
 
-      // Chladni restoring pull pulls displaced particles steadily back onto nodal lines.
-      const settleBoost = 1.0 + Math.min(1.4, z * 1.8);
+      // Interior spores pull back toward Chladni ridges; halo spores outside contour drift outward softly and fade.
+      const insideFactor = Math.max(0, 1 - Math.max(0, bodyDist - 0.68) / 0.14);
+      const settleBoost = 1.0 + Math.min(1.4, z * 1.6);
       const scale = clamp(-field / (gx * gx + gy * gy + 0.05), -2.4, 2.4);
-      const scatterAng = s0 * 62.83 + this.elapsed * 3.1;
-      const fx = scale * gx * attract * settleBoost - gy * 0.008 * (s0 - 0.5) + Math.cos(scatterAng) * this.grainScatter * 0.08;
-      const fy = scale * gy * attract * settleBoost + gx * 0.008 * (s0 - 0.5) + Math.sin(scatterAng) * this.grainScatter * 0.08;
+      const scatterAng = s0 * 62.83 + this.elapsed * 2.4;
 
-      vx = clamp(vx * damping + fx * dt, -0.82, 0.82);
-      vy = clamp(vy * damping + fy * dt, -0.82, 0.82);
-      let nu = u + vx * dt;
-      let nv = v + vy * dt;
+      // Subtle quiet outward spore drift off surface when audio rests/quiet.
+      const quietDrift = (1 - audioWake) * 0.014;
+      const rLen = Math.max(0.08, bodyDist);
+      const outX = (qx / rLen) * (quietDrift + (1 - insideFactor) * 0.022);
+      const outY = (qy / rLen) * (quietDrift + (1 - insideFactor) * 0.022);
 
-      if (nu < 0.04 || nu > 0.96) { nu = clamp(nu, 0.04, 0.96); vx *= -0.4; }
-      if (nv < 0.04 || nv > 0.96) { nv = clamp(nv, 0.04, 0.96); vy *= -0.4; }
-      // Gently contain specks within circular creature envelope so none clump along square corners.
-      const cu = nu - 0.5;
-      const cv = nv - 0.5;
-      const cr = Math.hypot(cu, cv);
-      if (cr > 0.43) {
-        const pull = (cr - 0.43) * 1.4;
-        vx -= (cu / cr) * pull * dt;
-        vy -= (cv / cr) * pull * dt;
-      }
+      const fx = scale * gx * attract * settleBoost * insideFactor - gy * 0.007 * (s0 - 0.5) + outX + Math.cos(scatterAng) * this.grainScatter * 0.06;
+      const fy = scale * gy * attract * settleBoost * insideFactor + gx * 0.007 * (s0 - 0.5) + outY + Math.sin(scatterAng) * this.grainScatter * 0.06;
+
+      vx = clamp(vx * damping + fx * dt, -0.78, 0.78);
+      vy = clamp(vy * damping + fy * dt, -0.78, 0.78);
+      const nu = u + vx * dt;
+      const nv = v + vy * dt;
 
       // Spring Z lift smoothly back down to the surface ridges.
       vz = vz * zDamping - z * 10.5 * dt;
-      z = Math.max(0, Math.min(1.4, z + vz * dt));
+      z = Math.max(0, Math.min(1.3, z + vz * dt));
 
       this.grainVel[o2] = vx;
       this.grainVel[o2 + 1] = vy;
@@ -1064,9 +1102,9 @@ export class FinalArtwork {
     bu.uBreathScale.value = this.breathScalePos;
     bu.uEnergy.value = this.energy;
 
-    const targetLoudness = 0.16 + this.energy * 1.25 + this.iridescence * 1.15;
+    const targetLoudness = 0.14 + this.energy * 1.25 + this.iridescence * 1.15;
     this.loudnessScale += (targetLoudness - this.loudnessScale) * (1 - Math.exp(-dt * 12.0));
-    const bandDensity = 1.6 + harmonicComplexity(this.tracker.amps) * 2.8;
+    const bandDensity = 3.2 + harmonicComplexity(this.tracker.amps) * 5.6;
 
     const mu = this.bodyMaterial.uniforms;
     mu.uBreathScale.value = this.breathScalePos;
