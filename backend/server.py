@@ -32,6 +32,8 @@ TRACK_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 FEATURED_TRACK_IDS = (
     "y232E",    # That's House Music — Arnold & Lane
     "JajjkjY",  # ROVA - Body Rock — Coop Records (yellow car)
+    "bKVP9Wy",  # Jazz Funk In Da House — Ljazz
+    "91av0",    # Neon Jungle — CloZee
     "DvpNO",    # YOU GON LEARN SOME JAZZ TODAY — Masego
     "NYNXp",    # MF DOOM - GREAT DAY_KB EDIT — kennybeats
     "mWB22",    # Ambient Snow — Blop
@@ -62,9 +64,11 @@ FEATURED_TRACK_IDS = (
     "E2klM",    # Monsterea — Sleep Powder
 )
 FEATURED_DISPLAY = {
+    "bKVP9Wy": ("Jazz Funk In Da House", "Ljazz"),
     "y232E": ("That's House Music", "Arnold & Lane"),
+    "91av0": ("Neon Jungle", "CloZee"),
 }
-COLLECTION_SIZE = 30
+COLLECTION_SIZE = 32
 FEATURED_CACHE_SECONDS = 15 * 60
 ARTWORK_MIRROR_HOSTS = (
     "https://audius-content-4.figment.io",
