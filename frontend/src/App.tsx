@@ -71,6 +71,9 @@ export default function App() {
   const [coverProfile, setCoverProfile] = useState<CoverVisualProfile | null>(null);
   const [mode, setMode] = useState<'final' | 'monument' | 'optics' | 'horizon' | 'flow04' | 'loom' | 'flow' | 'resonance' | 'physical'>('final');
   const [debugOpen, setDebugOpen] = useState(false);
+  const [freezeTimeSec, setFreezeTimeSec] = useState(48);
+  const [frozenAll, setFrozenAll] = useState(false);
+  const resumeAudioOnUnfreezeRef = useRef(false);
   const [plateMotionTunables, setPlateMotionTunables] = useState<PlateMotionTunables>({ ...DEFAULT_PLATE_MOTION_TUNABLES });
   const [playbackClock, setPlaybackClock] = useState({ current: 0, duration: 0 });
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -152,8 +155,12 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     setCoverProfile(null);
+    setError(null);
     analyzeCover(coverUrl).then((profile) => {
-      if (!cancelled) setCoverProfile(profile);
+      if (!cancelled) {
+        setError(null);
+        setCoverProfile(profile);
+      }
     }).catch((reason: unknown) => {
       if (!cancelled) setError(reason instanceof Error ? reason.message : 'The cover could not be analyzed.');
     });
@@ -330,6 +337,7 @@ export default function App() {
   const togglePause = async () => {
     const next = !paused;
     setPaused(next);
+    if (!next) setFrozenAll(false);
     artworkRef.current?.setPaused(next);
     if (mode === 'flow04') {
       const track = audioTrackRef.current;
@@ -345,6 +353,52 @@ export default function App() {
           setAudioError(reason instanceof Error ? reason.message : 'Audio playback could not resume.');
         }
       }
+    }
+  };
+
+  const toggleFreezeAll = async () => {
+    const track = audioTrackRef.current;
+    if (frozenAll || paused) {
+      setFrozenAll(false);
+      setPaused(false);
+      artworkRef.current?.setPaused(false);
+      if (resumeAudioOnUnfreezeRef.current && track && audioFileRef.current && !audioElementRef.current?.ended) {
+        try {
+          await track.play();
+          setAudioPlaying(true);
+        } catch (reason) {
+          setAudioError(reason instanceof Error ? reason.message : 'Audio playback could not resume.');
+        }
+      }
+      resumeAudioOnUnfreezeRef.current = false;
+      return;
+    }
+
+    resumeAudioOnUnfreezeRef.current = Boolean(track?.isPlaying);
+    track?.pause();
+    setAudioPlaying(false);
+    setPaused(true);
+    setFrozenAll(true);
+    artworkRef.current?.setPaused(true);
+  };
+
+  const freezeFixedMoment = () => {
+    const track = audioTrackRef.current;
+    const duration = track?.duration ?? analysis?.audio.durationSeconds ?? 0;
+    const targetSec = duration > 0 ? Math.min(duration, Math.max(0, freezeTimeSec)) : Math.max(0, freezeTimeSec);
+    resumeAudioOnUnfreezeRef.current = false;
+    if (track) {
+      track.pause();
+      track.seek(targetSec);
+      setAudioPlaying(false);
+    }
+    setPlaybackClock({ current: targetSec, duration });
+    setPaused(true);
+    setFrozenAll(true);
+    if (artworkRef.current instanceof FinalArtwork) {
+      artworkRef.current.freezeAtMoment(targetSec, 1.0);
+    } else {
+      artworkRef.current?.setPaused(true);
     }
   };
 
@@ -554,6 +608,11 @@ export default function App() {
     }
     try {
       if (!analysis && !(await analyzeSelectedAudio())) return;
+      if (paused || frozenAll) {
+        setPaused(false);
+        setFrozenAll(false);
+        artworkRef.current?.setPaused(false);
+      }
       if (artworkRef.current instanceof Flow04Artwork) { artworkRef.current.preparePlayback(); setPaused(false); }
       await track.play();
       setAudioPlaying(true);
@@ -782,6 +841,28 @@ export default function App() {
               <button type="button" onClick={togglePause}>
                 {paused ? 'RESUME VISUAL' : 'PAUSE VISUAL'}
               </button>
+            </div>
+            <div className="final-debug-freeze">
+              <button type="button" onClick={() => void toggleFreezeAll()} aria-pressed={frozenAll}>
+                {frozenAll || paused ? 'UNFREEZE TIME + AUDIO' : 'FREEZE TIME + AUDIO'}
+              </button>
+              <div className="final-debug-fixed-row">
+                <button type="button" onClick={freezeFixedMoment}>
+                  FREEZE FIXED (I=1)
+                </button>
+                <label className="final-debug-time-input">
+                  <span>@</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={freezeTimeSec}
+                    aria-label="Freeze timestamp in seconds"
+                    onChange={(event) => setFreezeTimeSec(Math.max(0, Number(event.target.value) || 0))}
+                  />
+                  <span>s</span>
+                </label>
+              </div>
             </div>
             <div className="final-debug-tuning">
               <label>Skin flow &amp; swell <output>{settings.flowStrength.toFixed(2)}</output>

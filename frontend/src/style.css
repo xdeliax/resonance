@@ -622,6 +622,47 @@ audio { display: none; }
   padding: 6px 9px;
   cursor: pointer;
 }
+.final-debug-freeze {
+  display: grid;
+  gap: 8px;
+}
+.final-debug-freeze button {
+  border: 1px solid rgba(248, 247, 242, .55);
+  background: rgba(248, 247, 242, .06);
+  color: #fff;
+  font: 600 9px/1 'Roboto', sans-serif;
+  letter-spacing: .08em;
+  padding: 7px 9px;
+  cursor: pointer;
+}
+.final-debug-freeze button[aria-pressed='true'] {
+  background: rgba(248, 247, 242, .22);
+  border-color: #f8f7f2;
+}
+.final-debug-fixed-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.final-debug-time-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(248, 247, 242, .42);
+  padding: 4px 6px;
+  font: 500 10px/1 'Azeret Mono', monospace;
+  color: rgba(255, 255, 255, .85);
+}
+.final-debug-time-input input {
+  width: 44px;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font: 500 10px/1 'Azeret Mono', monospace;
+  text-align: right;
+  outline: none;
+}
 .final-debug-tuning {
   display: grid;
   gap: 10px;
@@ -681,3 +722,55 @@ audio { display: none; }
   .canvas-mode-select .mode-switch button:nth-child(even) { border-left: 1px solid #f8f7f2; }
   .canvas-mode-select .mode-switch button:nth-child(n+3) { border-top: 1px solid #f8f7f2; }
 }
+
+.canvas-revision-frame {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #17141b;
+}
+
+body:not(:has(.canvas-nav, .canvas-revision-frame)) .canvas-revision-controls { display: none; }
+
+.canvas-revision-controls {
+  position: fixed;
+  z-index: 1000;
+  top: 0.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 0.3rem;
+  width: max-content;
+  max-width: calc(100vw - 1.5rem);
+  color: #fff;
+  font: 12px system-ui, sans-serif;
+}
+
+.canvas-revision-panel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  max-width: 100%;
+  padding: 0.3rem;
+  border: 1px solid #746a7b;
+  border-radius: 5px;
+  background: #17141b;
+}
+
+.canvas-revision-controls button,
+.canvas-revision-controls select {
+  min-height: 27px;
+  border: 1px solid #746a7b;
+  border-radius: 3px;
+  padding: 0.15rem 0.4rem;
+  color: inherit;
+  background: #222028;
+  font: inherit;
+}
+
+.canvas-revision-controls select { max-width: min(25rem, calc(100vw - 7rem)); }
+.canvas-revision-controls button:disabled { opacity: 0.45; }

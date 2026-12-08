@@ -49,13 +49,16 @@ export const DEFAULT_PLATE_MOTION_TUNABLES: PlateMotionTunables = {
   kickDeg: 1.5,
 };
 
-const MESH_SEGMENTS = 128;
-const BAKE_RES = 768;
+const MESH_SEGMENTS = 204;
+const BAKE_RES = 1024;
 const GRAIN_GRID_RES = 64;
-const GRAIN_COUNT = 5500;
-const MAX_PIXEL_RATIO = 1.25;
+const GRAIN_COUNT = 6000;
+const MAX_PIXEL_RATIO = 2.0;
+const FALLBACK_PIXEL_RATIO = 1.5;
+const BLUE_NOISE_SIZE = 32;
 const LENS_RADIUS = 0.19;
 const HISTORY_LEN = 160;
+const PERF_WINDOW = 180;
 const clamp = (v: number, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
 const smoothstepJS = (e0: number, e1: number, x: number) => {
   const t = clamp((x - e0) / Math.max(1e-5, e1 - e0));
@@ -74,18 +77,11 @@ const backdropFragment = /* glsl */ `
   uniform vec3 uNextPalette[5];
   uniform vec3 uOuterBg;
   uniform float uAspect;
-  uniform float uBreathScale;
   uniform float uEnergy;
+  uniform sampler2D uBlueNoiseTex;
   varying vec2 vUv;
 
-  float hash(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-  }
-
   void main() {
-    // Keep the room glow and shadow aligned with the lower creature framing.
     vec2 center = vec2(0.50, 0.54);
     vec2 d = (vUv - center) * vec2(uAspect, 1.0);
     float dist = length(d);
@@ -104,18 +100,56 @@ const backdropFragment = /* glsl */ `
 
     vec3 col = uOuterBg + normTint * (innerGlow + midWash) * contrastGuard;
 
-    // Studio contact ambient occlusion + directional key-light offset shadow grounding the creature in the void.
-    float shadowScale = 1.0 - (uBreathScale - 1.0) * 2.2;
-    vec2 sDir = vec2((d.x - 0.045) / (0.28 * shadowScale), (d.y + 0.17) / 0.18);
-    vec2 sContact = vec2(d.x / (0.26 * shadowScale), (d.y + 0.22) / 0.095);
-    float dropShadow = exp(-dot(sDir, sDir) * 2.2) * 0.36 + exp(-dot(sContact, sContact) * 3.0) * 0.32;
-    col *= (1.0 - clamp(dropShadow, 0.0, 0.58));
+    // Blue-noise triangular dither on linear room gradient to prevent banding.
+    vec2 bnSample = texture2D(uBlueNoiseTex, gl_FragCoord.xy / ${BLUE_NOISE_SIZE}.0).rg;
+    float tri = bnSample.r + bnSample.g - 1.0;
+    col = max(vec3(0.0), col + tri * (0.75 / 255.0));
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
 
-    // Full-frame film grain pass over the dark room backdrop.
-    col += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.016;
-    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+const postVertex = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const postFragment = /* glsl */ `
+  uniform sampler2D uSceneTex;
+  uniform sampler2D uBlueNoiseTex;
+  uniform vec2 uResolution;
+  varying vec2 vUv;
+
+  float hash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  void main() {
+    vec2 invRes = 1.0 / max(vec2(1.0), uResolution);
+    // Exact 1:1 center sample: zero blur on creature silhouette or interior detail.
+    vec3 col = texture2D(uSceneTex, vUv).rgb;
+
+    // Faint, tight highlight-only bloom (threshold > 0.88, 1.5 px radius, zero body blur).
+    vec3 b0 = max(vec3(0.0), texture2D(uSceneTex, vUv + vec2(1.5, 0.0) * invRes).rgb - 0.88);
+    vec3 b1 = max(vec3(0.0), texture2D(uSceneTex, vUv - vec2(1.5, 0.0) * invRes).rgb - 0.88);
+    vec3 b2 = max(vec3(0.0), texture2D(uSceneTex, vUv + vec2(0.0, 1.5) * invRes).rgb - 0.88);
+    vec3 b3 = max(vec3(0.0), texture2D(uSceneTex, vUv - vec2(0.0, 1.5) * invRes).rgb - 0.88);
+    col += (b0 + b1 + b2 + b3) * 0.055;
+
+    gl_FragColor = vec4(col, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
+
+    // Blue-noise triangular dither + single unified film grain pass AFTER tone mapping & sRGB encoding.
+    vec2 bnSample = texture2D(uBlueNoiseTex, gl_FragCoord.xy / ${BLUE_NOISE_SIZE}.0).rg;
+    float tri = bnSample.r + bnSample.g - 1.0;
+    gl_FragColor.rgb += tri * (1.25 / 255.0);
+    gl_FragColor.rgb += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.015;
+    gl_FragColor.rgb = clamp(gl_FragColor.rgb, 0.0, 1.0);
   }
 `;
 
@@ -222,15 +256,16 @@ const skeletonGlsl = /* glsl */ `
     return clamp(uv + vec2(wx, wy) * (0.065 * warpAmount), 0.0, 1.0);
   }
 
-  // Smooth contour distance field: < 0.80 inside, >= 0.80 outside (restrained organic shape when inflated).
+  // Smooth contour distance field: circular plate at I=0, "new resonance" waisted organic contour at I=1.
   float evalBodyContourDist(vec2 uv, float inflation) {
-    float easeI = inflation * inflation * (3.0 - 2.0 * inflation);
     vec2 p = uv * 2.0 - 1.0;
     float plateDist = length(p);
+    if (inflation <= 0.001) return plateDist;
+    float easeI = inflation * inflation * (3.0 - 2.0 * inflation);
 
-    float waist = 1.0 + 0.12 * sin(p.y * 2.6 + 0.55) - 0.08 * p.y;
-    vec2 q = vec2(p.x / waist + 0.05 * sin(p.y * 1.9 - 0.4), p.y * 0.96 - 0.035 * p.x);
-    float edgeWarp = (fbm(uv * 2.9 + vec2(1.7, -0.9)) - 0.5) * 0.12;
+    float waist = 1.0 + 0.22 * sin(p.y * 2.6 + 0.55) - 0.14 * p.y;
+    vec2 q = vec2(p.x / waist + 0.09 * sin(p.y * 1.9 - 0.4), p.y * 0.92 - 0.06 * p.x);
+    float edgeWarp = (fbm(uv * 2.9 + vec2(1.7, -0.9)) - 0.5) * 0.28;
     float creatureDist = length(q) + edgeWarp;
     return mix(plateDist, creatureDist, easeI);
   }
@@ -270,6 +305,7 @@ const bakeFragment = /* glsl */ `
 `;
 
 const bodyPosGlsl = /* glsl */ `
+
   vec3 evalBodyPosFromTex(
     vec2 uv,
     sampler2D fieldTex,
@@ -281,13 +317,15 @@ const bodyPosGlsl = /* glsl */ `
     float squashMin
   ) {
     vec2 p = uv * 2.0 - 1.0;
-    vec4 tex = texture2D(fieldTex, uv);
-    float edgeDist = tex.a;
-    // Gentle mesh falloff prevents triangle stair-stepping along the crisp per-pixel edge bevel.
-    float mask = 1.0 - smoothstep(0.60, 0.86, edgeDist);
+    float inBounds = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
+    vec4 tex = texture2D(fieldTex, clamp(uv, 0.0, 1.0));
+    float edgeDist = mix(length(p), tex.a, inBounds);
+    float easeI = inflation * inflation * (3.0 - 2.0 * inflation);
+    float plateMask = 1.0 - smoothstep(0.60, 0.86, edgeDist);
+    float commitMask = 1.0 - smoothstep(0.66, 0.88, edgeDist);
+    float mask = mix(plateMask, commitMask, easeI);
     float field = tex.r * mask;
 
-    float easeI = inflation * inflation * (3.0 - 2.0 * inflation);
     float zScale = mix(squashMin, 1.0, easeI);
 
     float r = length(p);
@@ -295,21 +333,16 @@ const bodyPosGlsl = /* glsl */ `
     float waveA = sin(ang * 2.0 + timeVal * 0.44) * cos(ang * 3.0 - timeVal * 0.31);
     float waveB = sin(ang * 5.0 - timeVal * 0.37 + 1.4) * 0.45;
     float rimTaper = smoothstep(0.20, 0.86, r) * mask * easeI;
-    // Step 2: Cap radial morph strictly at baseline proportions so it never swells past original silhouette.
-    float radialMorph = clamp(
-      1.0 + rimTaper * (waveA * 0.018 + waveB * 0.008 + bassMass * 0.010 + clamp(tex.r, -1.0, 1.0) * 0.008),
-      0.97,
-      1.018
-    );
+    float radialMorph = 1.0 + rimTaper * (waveA * 0.052 + waveB * 0.022 + bassMass * 0.032 + clamp(tex.r, -1.0, 1.0) * 0.022);
 
-    float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * 0.52;
-    float drapeFold = sin(p.x * 2.4 - p.y * 1.8 + 0.6) * 0.13 * mask * easeI;
-    float creaseIndent = (1.0 - smoothstep(0.0, 0.065, abs(field))) * 0.075 * mask;
+    float dome = cos(clamp(r * 1.12, 0.0, 1.570796)) * mix(0.52, 0.62, easeI);
+    float drapeFold = sin(p.x * 2.4 - p.y * 1.8 + 0.6) * 0.24 * mask * easeI;
+    float creaseIndent = (1.0 - smoothstep(0.0, 0.065, abs(field))) * mix(0.075, 0.085, easeI) * mask;
 
-    float x = ((p.x * 1.48 + sin(p.y * 2.2 + drapeFold * 1.8) * 0.07 * mask * easeI) * radialMorph) * mix(1.0, breathScale, easeI);
-    float y = ((p.y * 1.54 + cos(p.x * 2.0 - drapeFold * 1.5) * 0.05 * mask * easeI) * radialMorph + 0.03 * easeI) * mix(1.0, breathScale, easeI);
+    float x = ((p.x * 1.48 + sin(p.y * 2.2 + drapeFold * 1.8) * 0.16 * mask * easeI) * radialMorph) * mix(1.0, breathScale, easeI);
+    float y = ((p.y * mix(1.54, 1.58, easeI) + cos(p.x * 2.0 - drapeFold * 1.5) * 0.12 * mask * easeI) * radialMorph + 0.06 * easeI) * mix(1.0, breathScale, easeI);
     // Step 2: Squash geometry cleanly along view axis (z_scale = lerp(squashMin, 1.0, easeInOut(I))).
-    float z = (dome + drapeFold + field * swellStrength * 0.65 - creaseIndent) * zScale * mix(1.0, breathScale, easeI);
+    float z = (dome + drapeFold + field * swellStrength * mix(0.65, 0.72, easeI) - creaseIndent) * zScale * mix(1.0, breathScale, easeI);
     return vec3(x, y, z);
   }
 `;
@@ -326,19 +359,17 @@ const bodyVertex = /* glsl */ `
   varying vec2 vUv;
   varying vec3 vNormal;
   varying vec3 vWorldPos;
-  varying float vBodyMask;
 
   ${bodyPosGlsl}
 
   void main() {
-    vUv = uv;
-    float edgeDist = texture2D(uFieldTex, uv).a;
-    vBodyMask = 1.0 - smoothstep(0.73, 0.82, edgeDist);
+    vec2 plateUv = position.xy * 0.5 + 0.5;
+    vUv = plateUv;
 
-    vec3 pos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
+    vec3 pos = evalBodyPosFromTex(plateUv, uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
     float eps = 0.014;
-    vec3 px = evalBodyPosFromTex(uv + vec2(eps, 0.0), uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
-    vec3 py = evalBodyPosFromTex(uv + vec2(0.0, eps), uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
+    vec3 px = evalBodyPosFromTex(plateUv + vec2(eps, 0.0), uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
+    vec3 py = evalBodyPosFromTex(plateUv + vec2(0.0, eps), uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
     vNormal = normalize(cross(px - pos, py - pos));
     if (vNormal.z < 0.0) vNormal = -vNormal;
 
@@ -362,6 +393,7 @@ const bodyFragment = /* glsl */ `
   uniform float uBandDensity;
   uniform float uKeyHue;
   uniform float uRainbowFlash;
+  uniform float uColorlessCover;
   uniform float uInflation;
   uniform float uSymmetryB;
   uniform float uPatternAngle;
@@ -372,7 +404,6 @@ const bodyFragment = /* glsl */ `
   varying vec2 vUv;
   varying vec3 vNormal;
   varying vec3 vWorldPos;
-  varying float vBodyMask;
 
   ${skeletonGlsl}
 
@@ -396,7 +427,8 @@ const bodyFragment = /* glsl */ `
     vec3 rawCos = 0.5 + 0.5 * cos(6.2831853 * (phase + vec3(0.0, 0.33, 0.67)));
 
     float ringWave = dot(rawCos, vec3(0.32, 0.48, 0.20));
-    float band = smoothstep(0.54, 0.86, ringWave);
+    float rw = clamp(fwidth(ringWave) * 1.15, 0.002, 0.08);
+    float band = smoothstep(0.65 - rw, 0.65 + rw, ringWave);
 
     float hueOffset = sin(6.2831853 * (phase + 0.10)) * (60.0 / 360.0);
     float limitedHue = fract(keyHue + hueOffset);
@@ -409,15 +441,21 @@ const bodyFragment = /* glsl */ `
     }
 
     float ampGate = smoothstep(0.055, 0.22, amp);
-    float loudGate = smoothstep(0.24, 1.05, loudnessScale + rainbowFlash * 0.45);
+    float loudGate = smoothstep(0.26, 1.05, loudnessScale + rainbowFlash * 0.45);
     float bandStrength = ampGate * loudGate * (0.38 + 0.62 * fresnel) * (1.0 + rainbowFlash * 0.35);
 
     vec3 sculpted = skin * (1.0 - (1.0 - band) * bandStrength * 0.18);
     return sculpted + hueBand * (band * bandStrength * 0.48);
   }
 
-  // Crisp Flow-Study ink rotated strictly with the field; tight inside lobes at I=0, flowing as I rises.
-  vec3 evalCrispInk(vec3 pal[5], vec2 inkUv, float field, vec2 gradDir, float flowT, float easeI) {
+
+  float aaBand(float edge, float val, float maxSpan) {
+    float w = clamp(fwidth(val) * 0.85, 0.0004, maxSpan);
+    return smoothstep(edge - w, edge + w, val);
+  }
+
+  // Crisp Flow-Study ink rotated strictly with the field; analytic fwidth AA keeps lobe edges razor sharp at any scale.
+  vec3 evalCrispInk(vec3 pal[5], vec2 inkUv, float field, vec2 gradDir, float flowT, float easeI, float flatWeight) {
     float inkDrift = mix(0.015, 0.11, easeI);
     vec2 ridgeFlow = inkUv - gradDir * (field * inkDrift) + vec2(-gradDir.y, gradDir.x) * (flowT * 0.09 * easeI);
     float m1 = fbm(ridgeFlow * 3.4 + vec2(flowT * 0.14 * easeI, -flowT * 0.10 * easeI));
@@ -428,18 +466,22 @@ const bodyFragment = /* glsl */ `
     float swellLo = mix(0.11, 0.08, easeI);
     float swellHi = mix(0.20, 0.25, easeI);
     float swell = smoothstep(swellLo, swellHi, abs(field));
-    float b1Edge = mix(0.025, 0.05, easeI);
-    float band1 = smoothstep(0.42, 0.42 + b1Edge, m1 * (0.42 + 0.20 * easeI) + swell * (0.58 - 0.20 * easeI));
+    float b1Span = mix(0.012, 0.025, easeI);
+    float v1 = m1 * (0.42 + 0.20 * easeI) + swell * (0.58 - 0.20 * easeI);
+    float band1 = mix(aaBand(0.445, v1, b1Span), smoothstep(0.42, 0.445, v1), flatWeight);
     col = mix(col, pal[1], band1 * 0.92);
 
-    float band2 = smoothstep(0.54, 0.54 + b1Edge, m2 * (0.52 + 0.18 * easeI) + swell * (0.48 - 0.18 * easeI));
+    float v2 = m2 * (0.52 + 0.18 * easeI) + swell * (0.48 - 0.18 * easeI);
+    float band2 = mix(aaBand(0.565, v2, b1Span), smoothstep(0.54, 0.565, v2), flatWeight);
     col = mix(col, pal[2], band2 * 0.92);
 
-    float bandLight = smoothstep(0.69, 0.74, m1 * 0.50 + swell * 0.50);
+    float lightValue = m1 * 0.50 + swell * 0.50;
+    float bandLight = mix(aaBand(0.715, lightValue, 0.025), smoothstep(0.69, 0.74, lightValue), flatWeight);
     col = mix(col, pal[3], bandLight * 0.68);
 
-    float accentSeam = smoothstep(0.63, 0.67, m2) * (1.0 - smoothstep(0.72, 0.76, m2)) * swell;
-    col = mix(col, pal[4], accentSeam * 0.95);
+    float accentSeam = aaBand(0.65, m2, 0.020) * (1.0 - aaBand(0.74, m2, 0.020)) * swell;
+    float flatAccentSeam = smoothstep(0.63, 0.67, m2) * (1.0 - smoothstep(0.72, 0.76, m2)) * swell;
+    col = mix(col, pal[4], mix(accentSeam, flatAccentSeam, flatWeight) * 0.95);
 
     return col;
   }
@@ -450,85 +492,118 @@ const bodyFragment = /* glsl */ `
     float aspect = res.x / res.y;
     float lensDist = length(vec2((screenUv.x - uLensPos.x) * aspect, screenUv.y - uLensPos.y));
     float inLens = (1.0 - smoothstep(${(LENS_RADIUS - 0.008).toFixed(4)}, ${LENS_RADIUS.toFixed(4)}, lensDist)) * uLensActive;
+    float bezel = 1.0 - smoothstep(0.0, 0.0045, abs(lensDist - ${(LENS_RADIUS - 0.002).toFixed(4)}));
+    float bezelAlpha = bezel * uLensActive * 0.92;
 
     float easeI = uInflation * uInflation * (3.0 - 2.0 * uInflation);
+    float flatWeight = 1.0 - smoothstep(0.0, 0.25, uInflation);
+    float plateWeight = 1.0 - easeI;
 
-    vec4 baked = texture2D(uFieldTex, vUv);
-    float fieldRaw = baked.r;
-    vec2 fieldGrad = baked.gb;
-    float edgeDist = baked.a;
-    float ew = max(fwidth(edgeDist), 0.0028);
-    float edgeFeather = mix(0.014, 0.030, easeI);
-    float crispAlpha = 1.0 - smoothstep(0.80 - ew * 1.4, 0.80 + edgeFeather + ew * 1.8, edgeDist);
-    float bodyMask = 1.0 - smoothstep(0.74, 0.815, edgeDist);
-
-    if (crispAlpha < 0.015 && inLens < 0.02) discard;
-
-    float gradMag = length(fieldGrad);
-    vec2 gradDir = gradMag > 0.001 ? fieldGrad / gradMag : vec2(0.0, 1.0);
-
-    float field = fieldRaw * bodyMask;
-    float sd = abs(fieldRaw) / max(gradMag, 0.22);
-
-    // Sculpted 3D normal: deformed mesh + smooth lobe relief + crisp crease bevel + tight perimeter lip curvature.
-    float crease = 1.0 - smoothstep(0.0, 0.020, sd);
-    vec2 rimDir = normalize(vUv * 2.0 - 1.0 + vec2(1e-4));
-    float rimBevel = smoothstep(0.64, 0.805, edgeDist);
-    vec3 N = normalize(
-      vNormal
-      + vec3(gradDir * (fieldRaw >= 0.0 ? 1.0 : -1.0), 0.0) * crease * (0.28 + 0.16 * easeI)
-      + vec3(gradDir * (fieldRaw * 0.09 * easeI), 0.0)
-      + vec3(rimDir * (rimBevel * (0.48 + 0.36 * easeI)), 0.0)
+    // Evaluate contour distance analytically per-pixel for razor-sharp 1-2 px AA at any zoom.
+    float edgeDist = evalBodyContourDist(vUv, uInflation);
+    float ew = max(fwidth(edgeDist), 1e-4);
+    float crispAlpha = 1.0 - smoothstep(0.80 - ew * 0.75, 0.80 + ew * 0.75, edgeDist);
+    // 48758d7 used separate masks for ink coverage and silhouette opacity.
+    // Near the rim the ink recedes to the dark base before the silhouette fades.
+    vec4 baked = texture2D(uFieldTex, clamp(vUv, 0.0, 1.0));
+    float flatEdgeDist = baked.a;
+    float flatEdgeWidth = max(fwidth(flatEdgeDist), 0.0028);
+    float flatAlpha = 1.0 - smoothstep(
+      0.80 - flatEdgeWidth * 1.4, 0.814 + flatEdgeWidth * 1.8, flatEdgeDist
     );
-    vec3 V = normalize(cameraPosition - vWorldPos);
+    float flatInkMask = 1.0 - smoothstep(0.74, 0.815, flatEdgeDist);
+    float silhouetteAlpha = mix(crispAlpha, flatAlpha, flatWeight);
+    float inkMask = mix(crispAlpha, flatInkMask, flatWeight);
 
-    vec3 keyLight = normalize(vec3(0.54, 0.68, 0.82));
-    float diff = clamp(dot(N, keyLight), 0.0, 1.0);
-    float fresnel = pow(max(0.0001, 1.0 - abs(dot(N, V))), 3.4);
+    float alphaCutoff = mix(0.01, 0.015, flatWeight);
+    if (silhouetteAlpha < alphaCutoff && inLens < 0.02 && bezelAlpha < 0.02) discard;
 
-    // Step 3: rotate ink coordinates & gradient by uPatternAngle so ink rotates cleanly with the skeleton.
-    vec2 inkUv = rotateUv(vUv, uPatternAngle);
-    vec2 inkGradDir = rotateDir(gradDir, uPatternAngle);
-    vec3 prevSkin = evalCrispInk(uPrevPalette, inkUv, field, inkGradDir, uFlowTime, easeI);
-    vec3 nextSkin = evalCrispInk(uNextPalette, inkUv, field, inkGradDir, uFlowTime, easeI);
+    vec3 skin = vec3(0.0);
+    if (silhouetteAlpha >= alphaCutoff) {
+      float fieldRaw = baked.r;
+      vec2 fieldGrad = baked.gb;
 
-    float waveFront = uTransitionProgress * 0.62;
-    float frontJitter = (fbm(inkUv * 4.5) - 0.5) * 0.045;
-    float transitionMask = uTransitionProgress >= 0.999
-      ? 1.0
-      : (uTransitionProgress <= 0.001 ? 0.0 : (1.0 - smoothstep(waveFront - 0.015, waveFront + 0.012, sd + frontJitter)));
-    vec3 skin = mix(prevSkin, nextSkin, transitionMask);
+      float gradMag = length(fieldGrad);
+      vec2 gradDir = gradMag > 0.001 ? fieldGrad / gradMag : vec2(0.0, 1.0);
 
-    skin *= (1.0 - crease * (0.24 + 0.14 * easeI));
+      float field = fieldRaw * inkMask;
+      float sd = abs(fieldRaw) / max(gradMag, 0.22);
 
-    // At I=0, show crisp structural Chladni lines uniformly across the plate; as I rises, localize with organic mask.
-    float orgRegion = smoothstep(0.53, 0.68, fbm(inkUv * 1.85 + vec2(uTime * 0.03 * easeI, -uTime * 0.025 * easeI)));
-    float regionMask = mix(1.0, orgRegion, easeI);
-    float lineWidth = mix(0.0032, mix(0.0018, 0.0052, clamp(uEnergy, 0.0, 1.0)), easeI);
-    float fw = max(fwidth(sd), 0.0009);
-    float line = (1.0 - smoothstep(lineWidth, lineWidth + fw * 1.4, sd)) * regionMask * bodyMask;
-    vec3 ridgePaletteTint = mix(uNextPalette[1], uNextPalette[3], 0.52);
-    vec3 lineCol = mix(uNextPalette[0] * 0.48, ridgePaletteTint, 0.34 + 0.38 * uBrightness);
-    vec3 plateLineCol = mix(ridgePaletteTint, vec3(0.92, 0.90, 0.84), 0.52);
-    skin = mix(skin, mix(plateLineCol, lineCol, easeI), line * mix(0.86, 0.36 + 0.36 * uEnergy, easeI));
+      // Flat plate keeps crisp crease & rim bevel; inflated state uses "new resonance" interior shading with hard edge.
+      float crease = 1.0 - smoothstep(0.0, mix(0.020, 0.022, easeI), sd);
+      vec2 rimDir = normalize(vUv * 2.0 - 1.0 + vec2(1e-4));
+      float rimBevel = smoothstep(0.64, 0.805, mix(edgeDist, flatEdgeDist, flatWeight));
+      vec3 N = normalize(
+        vNormal
+        + vec3(gradDir * (fieldRaw >= 0.0 ? 1.0 : -1.0), 0.0) * crease * mix(0.28, 0.38, easeI)
+        + vec3(rimDir * (rimBevel * 0.48 * plateWeight), 0.0)
+      );
+      vec3 V = normalize(cameraPosition - vWorldPos);
 
-    float tooth = noise(inkUv * (240.0 + uBrightness * 260.0));
-    float sharpSpec = pow(max(0.0001, diff), 4.2 + uBrightness * 14.0);
-    // Keep plate reading bright & crisp top-down at I=0; smoothly shift into rich sculpted shading + deep rim shadow as I rises.
-    float rimAmbientOcc = 1.0 - rimBevel * (1.0 - diff) * (0.28 + 0.32 * easeI);
-    float lightCurve = mix(0.86 + 0.14 * diff, 0.24 + 0.76 * pow(max(0.0001, diff), 1.22), easeI);
-    skin *= lightCurve * rimAmbientOcc * (0.95 + (tooth - 0.5) * (0.06 + 0.12 * uBrightness));
-    skin += uNextPalette[3] * sharpSpec * (0.05 + 0.12 * uBrightness) * easeI;
+      vec3 keyLight = normalize(vec3(0.54, 0.68, 0.82));
+      float diff = clamp(dot(N, keyLight), 0.0, 1.0);
+      float fresnel = pow(max(0.0001, 1.0 - abs(dot(N, V))), mix(3.4, 2.6, easeI));
 
-    // Tight studio rim highlight on key-lit edge (avoid grey haze on shadowed underside).
-    vec3 rimTint = mix(uNextPalette[1], uNextPalette[3], 0.58);
-    skin += rimTint * fresnel * (0.14 + 0.86 * diff) * (0.20 + 0.18 * uEnergy) * easeI;
+      // Step 3: rotate ink coordinates & gradient by uPatternAngle so ink rotates cleanly with the skeleton.
+      vec2 inkUv = rotateUv(vUv, uPatternAngle);
+      vec2 inkGradDir = rotateDir(gradDir, uPatternAngle);
+      if (uTransitionProgress >= 0.999) {
+        skin = evalCrispInk(uNextPalette, inkUv, field, inkGradDir, uFlowTime, easeI, flatWeight);
+      } else if (uTransitionProgress <= 0.001) {
+        skin = evalCrispInk(uPrevPalette, inkUv, field, inkGradDir, uFlowTime, easeI, flatWeight);
+      } else {
+        vec3 prevSkin = evalCrispInk(uPrevPalette, inkUv, field, inkGradDir, uFlowTime, easeI, flatWeight);
+        vec3 nextSkin = evalCrispInk(uNextPalette, inkUv, field, inkGradDir, uFlowTime, easeI, flatWeight);
+        float waveFront = uTransitionProgress * 0.62;
+        float frontJitter = (fbm(inkUv * 4.5) - 0.5) * 0.045;
+        float transitionMask = 1.0 - smoothstep(waveFront - 0.015, waveFront + 0.012, sd + frontJitter);
+        skin = mix(prevSkin, nextSkin, transitionMask);
+      }
 
-    float amp = abs(field);
-    skin = applyAmplitudeContourBands(skin, amp, uKeyHue, uLoudnessScale * (0.25 + 0.75 * easeI), uBandDensity, uRainbowFlash, fresnel);
+      skin *= (1.0 - crease * mix(0.24, 0.34, easeI));
 
-    float maxCh = max(skin.r, max(skin.g, skin.b));
-    skin /= (0.94 + maxCh * 0.24);
+      // Ridges drawn from the field with analytic fwidth-based AA (crisp at 300% zoom).
+      float regionMask = easeI <= 0.001
+        ? 1.0
+        : mix(1.0, smoothstep(0.53, 0.68, fbm(inkUv * 1.85 + vec2(uTime * 0.03 * easeI, -uTime * 0.025 * easeI))), easeI);
+      float lineWidth = mix(0.0032, mix(0.0018, 0.0052, clamp(uEnergy, 0.0, 1.0)), easeI);
+      float fw = max(fwidth(sd), 1e-4);
+      float crispLine = 1.0 - smoothstep(lineWidth - fw * 0.65, lineWidth + fw * 0.65, sd);
+      float flatLine = 1.0 - smoothstep(lineWidth, lineWidth + max(fw, 0.0009) * 1.4, sd);
+      float line = mix(crispLine, flatLine, flatWeight) * regionMask * inkMask;
+      vec3 ridgePaletteTint = mix(uNextPalette[1], uNextPalette[3], 0.52);
+      vec3 lineCol = mix(uNextPalette[0] * 0.48, ridgePaletteTint, 0.34 + 0.38 * uBrightness);
+      vec3 plateLineCol = mix(ridgePaletteTint, vec3(0.92, 0.90, 0.84), 0.52);
+      skin = mix(skin, mix(plateLineCol, lineCol, easeI), line * mix(0.86, 0.36 + 0.36 * uEnergy, easeI));
+
+      float tooth = noise(inkUv * (mix(240.0, 220.0, easeI) + uBrightness * 260.0));
+      float sharpSpec = pow(max(0.0001, diff), mix(4.2, 3.4, easeI) + uBrightness * 14.0);
+      float rimAmbientOcc = 1.0 - rimBevel * (1.0 - diff) * 0.28 * plateWeight;
+      float lightCurve = mix(0.86 + 0.14 * diff, 0.28 + 0.72 * pow(max(0.0001, diff), 1.25), easeI);
+      float toothBase = mix(0.95, 0.94, easeI);
+      float toothAmp = mix(0.06 + 0.12 * uBrightness, 0.08 + 0.16 * uBrightness, easeI);
+      skin *= lightCurve * rimAmbientOcc * (toothBase + (tooth - 0.5) * toothAmp);
+      skin += uNextPalette[3] * sharpSpec * (0.04 + 0.10 * uBrightness) * easeI;
+
+      // Thin Fresnel rim light (~2-4 px) in a lighter tint of the song palette so the crisp edge reads clearly against the room.
+      float pxFromEdge = max(0.0, (0.80 - edgeDist) / ew);
+      float rimPxMask = (1.0 - smoothstep(1.0, 3.6, pxFromEdge)) * silhouetteAlpha;
+      vec3 rimLightTint = mix(uNextPalette[3], mix(uNextPalette[1], uNextPalette[4], 0.35), 0.28) * 1.24 + vec3(0.045);
+      float rimFresnel = 0.42 + 0.58 * pow(max(0.0001, 1.0 - abs(dot(N, V))), 2.0);
+      skin += rimLightTint * rimPxMask * rimFresnel * (0.50 + 0.50 * diff) * (0.65 + 0.30 * uEnergy) * easeI;
+
+      float amp = abs(field);
+      skin = applyAmplitudeContourBands(skin, amp, uKeyHue, uLoudnessScale * (0.25 + 0.75 * easeI), uBandDensity, uRainbowFlash, fresnel);
+
+      float maxCh = max(skin.r, max(skin.g, skin.b));
+      skin /= (0.94 + maxCh * 0.24);
+
+      // Give synthesized palettes deeper ink and brighter color bands.
+      float inkLuma = dot(skin, vec3(0.2126, 0.7152, 0.0722));
+      float contrastGain = mix(0.74, 1.17, smoothstep(0.025, 0.50, inkLuma));
+      vec3 contrastedInk = max(vec3(0.0), mix(vec3(inkLuma), skin, 1.15)) * contrastGain;
+      skin = mix(skin, contrastedInk, uColorlessCover);
+    }
 
     vec3 finalCol = skin;
 
@@ -549,23 +624,22 @@ const bodyFragment = /* glsl */ `
       float gridLine = 1.0 - smoothstep(0.0, 0.032, min(gridX, gridY));
       lensCol += vec3(0.08, 0.13, 0.16) * gridLine;
 
-      float lfw = max(fwidth(unwarpedSd), 0.0014);
-      float cleanNodal = 1.0 - smoothstep(0.0045, 0.0045 + lfw * 1.5, unwarpedSd);
-      float cleanHarmonic = 1.0 - smoothstep(0.0025, 0.0025 + lfw * 1.2, abs(abs(unwarpedField) - 0.30) * 0.35);
+      float lfw = max(fwidth(unwarpedSd), 1e-4);
+      float cleanNodal = 1.0 - smoothstep(0.0045 - lfw * 0.75, 0.0045 + lfw * 0.75, unwarpedSd);
+      float cleanHarmonic = 1.0 - smoothstep(0.0025 - lfw * 0.6, 0.0025 + lfw * 0.6, abs(abs(unwarpedField) - 0.30) * 0.35);
       lensCol = mix(lensCol, uNextPalette[1] * 0.75 + 0.22, cleanHarmonic * 0.32);
       lensCol = mix(lensCol, vec3(0.95, 0.93, 0.88), cleanNodal * 0.96);
-      finalCol = mix(skin, lensCol, inLens);
+      finalCol = silhouetteAlpha >= alphaCutoff ? mix(skin, lensCol, inLens) : lensCol;
     }
 
-    float bezel = 1.0 - smoothstep(0.0, 0.0045, abs(lensDist - ${(LENS_RADIUS - 0.002).toFixed(4)}));
-    finalCol = mix(finalCol, vec3(0.94, 0.92, 0.86), bezel * uLensActive * 0.92);
+    if (bezel > 0.01) {
+      vec3 bezelCol = vec3(0.94, 0.92, 0.86);
+      float baseVis = max(silhouetteAlpha, inLens);
+      finalCol = baseVis > 0.02 ? mix(finalCol, bezelCol, bezel * uLensActive * 0.92) : bezelCol;
+    }
 
-    finalCol += (hash(gl_FragCoord.xy * 0.85) - 0.5) * 0.015;
-
-    float alpha = max(crispAlpha, inLens * 0.96);
-    gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
+    float alpha = max(silhouetteAlpha, max(inLens * 0.96, bezelAlpha));
+    gl_FragColor = vec4(max(finalCol, 0.0), clamp(alpha, 0.0, 1.0));
   }
 `;
 
@@ -595,36 +669,43 @@ const grainVertex = /* glsl */ `
     float burstLift = clamp(position.z, 0.0, 1.5);
     vec4 tex = texture2D(uFieldTex, uv);
     float edgeDist = tex.a;
-    float bodyMask = 1.0 - smoothstep(0.74, 0.815, edgeDist);
-    float field = tex.r * bodyMask;
-
     float easeI = uInflation * uInflation * (3.0 - 2.0 * uInflation);
     float sandSettled = 1.0 - smoothstep(0.05, 0.32, uInflation);
+    // Keep spores strictly inside the crisp creature silhouette (no smudge/halo outside the outline).
+    float insideMask = 1.0 - smoothstep(0.755, 0.792, edgeDist);
+    float field = tex.r * insideMask;
 
     vec2 bp = uv * 2.0 - 1.0;
     float waist = 1.0 + 0.22 * sin(bp.y * 2.6 + 0.55) - 0.14 * bp.y;
     vec2 bq = vec2(bp.x / waist + 0.09 * sin(bp.y * 1.9 - 0.4), bp.y * 0.92 - 0.06 * bp.x);
-    float bodyDist = mix(length(bp), length(bq), easeI);
 
-    // Keep spores tightly embracing the crisp silhouette instead of spraying messy clouds far outside.
-    float haloAlpha = 1.0 - smoothstep(0.75, 0.87, edgeDist);
-    float mask = clamp(max(bodyMask, haloAlpha * (0.35 + 0.45 * burstLift) * easeI), 0.0, 1.0) * haloAlpha;
-
+    float insideBurst = 1.0 - smoothstep(0.68, 0.78, edgeDist);
     vec3 bodyPos = evalBodyPosFromTex(uv, uFieldTex, uBreathScale, uSwellStrength, uTime, uBassMass, uInflation, uSquashMin);
-    bodyPos.z += 0.014 + burstLift * 0.22 * (0.15 + 0.85 * easeI);
-    bodyPos.xy += bq * (burstLift * 0.032 * easeI);
+    bodyPos.z += mix(0.014, 0.015, easeI) + burstLift * mix(0.22 * 0.15, 0.22, easeI) * insideBurst;
+    bodyPos.xy += bq * (burstLift * 0.03 * easeI * insideBurst);
 
     vec4 mvPos = modelViewMatrix * vec4(bodyPos, 1.0);
-    // When I < 0.3, emphasize specks settled tightly onto the nodal sand lines (nearNode sharpens).
-    float nearNode = 1.0 - smoothstep(0.012, mix(0.30, 0.14, sandSettled), abs(field));
+    float nearNode = 1.0 - smoothstep(mix(0.012, 0.018, easeI), mix(0.14, 0.30, easeI), abs(field));
     float liftGlow = clamp(burstLift * 1.15, 0.0, 0.48);
-    float baseVisibility = mix(0.20 + 0.54 * nearNode + 0.18 * uEnergy + liftGlow, 0.08 + 0.85 * nearNode, sandSettled * 0.72);
-    vAlpha = mask * clamp(baseVisibility * (0.48 + 0.42 * uBrightness + liftGlow * 0.38 + sandSettled * 0.25), 0.08, 0.86);
+    float baseVisibility = mix(
+      mix(0.20, 0.22, easeI) + 0.54 * nearNode + mix(0.18, 0.18, easeI) * uEnergy + liftGlow,
+      0.08 + 0.85 * nearNode,
+      sandSettled * 0.72
+    );
+    vAlpha = insideMask * clamp(
+      baseVisibility * (0.48 + 0.44 * uBrightness + liftGlow * 0.38 + sandSettled * 0.25),
+      0.08,
+      0.88
+    );
     vPigment = aPigment;
     vSeed = aSeed.x;
 
     gl_Position = projectionMatrix * mvPos;
-    gl_PointSize = clamp((0.82 + aSeed.z * 1.15 + burstLift * 0.85 * easeI) * (uPixels / 820.0) * (4.4 / max(2.2, -mvPos.z)), 0.75, 3.0);
+    gl_PointSize = clamp(
+      (mix(0.82, 0.92, easeI) + aSeed.z * mix(1.15, 1.25, easeI) + burstLift * mix(0.0, 0.85, easeI)) * (uPixels / 820.0) * (4.4 / max(2.2, -mvPos.z)),
+      0.75,
+      3.4
+    );
   }
 `;
 
@@ -636,18 +717,86 @@ const grainFragment = /* glsl */ `
 
   void main() {
     vec2 p = gl_PointCoord * 2.0 - 1.0;
-    float wobble = 0.14 * sin(atan(p.y, p.x) * 3.0 + vSeed * 19.0);
+    float wobble = 0.12 * sin(atan(p.y, p.x) * 3.0 + vSeed * 19.0);
     float r = length(p) + wobble;
     if (r > 0.88 || vAlpha < 0.02) discard;
     int idx = int(vPigment + 0.5);
     vec3 col = uGrainColors[0];
     for (int i = 0; i < 4; i++) if (idx == i) col = uGrainColors[i];
-    float edge = 1.0 - smoothstep(0.55, 0.88, r);
+    float edge = 1.0 - smoothstep(0.62, 0.88, r);
     gl_FragColor = vec4(col, vAlpha * edge);
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
   }
 `;
+
+function createBlueNoiseTexture(size = BLUE_NOISE_SIZE): THREE.DataTexture {
+  const total = size * size;
+  const mask = size - 1;
+  let s = 0x9e3779b9;
+  const rand = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  const makeChannel = () => {
+    const vals = new Float32Array(total);
+    for (let i = 0; i < total; i += 1) vals[i] = (i + rand()) / total;
+    for (let i = total - 1; i > 0; i -= 1) {
+      const j = (rand() * (i + 1)) | 0;
+      const t = vals[i];
+      vals[i] = vals[j];
+      vals[j] = t;
+    }
+    const energy = (x: number, y: number) => {
+      let e = 0;
+      for (let dy = -2; dy <= 2; dy += 1) {
+        const yy = (y + dy + size) & mask;
+        for (let dx = -2; dx <= 2; dx += 1) {
+          if (dx === 0 && dy === 0) continue;
+          const xx = (x + dx + size) & mask;
+          const w = Math.exp(-(dx * dx + dy * dy) / 2.2);
+          e += w * (1 - Math.abs(vals[y * size + x] - vals[yy * size + xx]));
+        }
+      }
+      return e;
+    };
+    for (let pass = 0; pass < 3; pass += 1) {
+      for (let i = 0; i < total; i += 1) {
+        const x1 = i & mask;
+        const y1 = i / size | 0;
+        const j = (rand() * total) | 0;
+        const x2 = j & mask;
+        const y2 = j / size | 0;
+        const before = energy(x1, y1) + energy(x2, y2);
+        const tmp = vals[i];
+        vals[i] = vals[j];
+        vals[j] = tmp;
+        const after = energy(x1, y1) + energy(x2, y2);
+        if (after > before) {
+          vals[j] = vals[i];
+          vals[i] = tmp;
+        }
+      }
+    }
+    return vals;
+  };
+
+  const c0 = makeChannel();
+  const c1 = makeChannel();
+  const data = new Uint8Array(total * 4);
+  for (let i = 0; i < total; i += 1) {
+    data[i * 4] = Math.round(clamp(c0[i]) * 255);
+    data[i * 4 + 1] = Math.round(clamp(c1[i]) * 255);
+    data[i * 4 + 2] = data[i * 4];
+    data[i * 4 + 3] = 255;
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
 
 /**
  * Mode: FINAL — One Fused Living Organism + Flatten/Inflate Squash + Diagonal Break & Musical Rotation.
@@ -663,9 +812,18 @@ export class FinalArtwork {
   private bakeGeometry = new THREE.PlaneGeometry(2, 2);
   private bakeMaterial: THREE.ShaderMaterial;
 
+  private blueNoiseTex: THREE.DataTexture;
+  private sceneTarget: THREE.WebGLRenderTarget;
+  private msaaSamples = 0;
+  private postScene = new THREE.Scene();
+  private postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private postGeometry = new THREE.PlaneGeometry(2, 2);
+  private postMaterial: THREE.ShaderMaterial;
+
   private backdropGeometry = new THREE.PlaneGeometry(2, 2);
   private backdropMaterial: THREE.ShaderMaterial;
-  private bodyGeometry = new THREE.PlaneGeometry(2, 2, MESH_SEGMENTS, MESH_SEGMENTS);
+  // Extra outer skirt ensures the Reveal Lens never clips when hovering near the creature's outer rim.
+  private bodyGeometry = new THREE.PlaneGeometry(3.2, 3.2, MESH_SEGMENTS, MESH_SEGMENTS);
   private bodyMaterial: THREE.ShaderMaterial;
 
   private grainGeometry = new THREE.BufferGeometry();
@@ -690,6 +848,7 @@ export class FinalArtwork {
   private signature: SongSignature = signatureFromAnalysis(null);
   private rmsTimes: number[] = [];
   private rmsValues: number[] = [];
+  private brightnessValues: number[] = [];
   private rmsLow = 0.02;
   private rmsHigh = 0.25;
 
@@ -702,6 +861,7 @@ export class FinalArtwork {
   private elapsed = 0;
   private flowTime = 0;
   private paused = false;
+  private frozenAtTime: number | null = null;
   private disposed = false;
 
   // Step 2: Flatten / Inflate state
@@ -745,6 +905,16 @@ export class FinalArtwork {
   private fpsAccum = 0;
   private fpsFrames = 0;
   private displayedFps = 60;
+  private avgFps = 60;
+  private low1PctFps = 60;
+  private frameTimesMs = new Float32Array(PERF_WINDOW);
+  private frameTimeCursor = 0;
+  private frameTimeCount = 0;
+  private warmupFrames = 12;
+  private dprCap = MAX_PIXEL_RATIO;
+  private activeDpr = 1;
+  private overBudgetSec = 0;
+  private underBudgetSec = 0;
   private showFps = false;
 
   // Reveal Lens state
@@ -763,7 +933,7 @@ export class FinalArtwork {
     this.palette = chooseMaterialPalette(profile);
     this.colorEngine = new FinalColorEngine(this.palette);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
     this.renderer.setClearColor(VOID_OUTER_HEX);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.domElement.setAttribute(
@@ -772,6 +942,20 @@ export class FinalArtwork {
     );
     this.renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;';
     host.appendChild(this.renderer.domElement);
+
+    this.blueNoiseTex = createBlueNoiseTexture(BLUE_NOISE_SIZE);
+    this.msaaSamples = this.renderer.capabilities.isWebGL2
+      ? Math.min(4, this.renderer.capabilities.maxSamples || 0)
+      : 0;
+    this.sceneTarget = new THREE.WebGLRenderTarget(1, 1, {
+      type: this.renderer.capabilities.isWebGL2 ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+      samples: this.msaaSamples,
+    });
 
     this.bakeTarget = new THREE.WebGLRenderTarget(BAKE_RES, BAKE_RES, {
       type: THREE.HalfFloatType,
@@ -805,8 +989,8 @@ export class FinalArtwork {
         uNextPalette: { value: this.colorEngine.nextInkSlots.map((c) => c.clone()) },
         uOuterBg: { value: new THREE.Color(VOID_OUTER_HEX) },
         uAspect: { value: 1.6 },
-        uBreathScale: { value: 1.0 },
         uEnergy: { value: 0 },
+        uBlueNoiseTex: { value: this.blueNoiseTex },
       },
       depthTest: false,
       depthWrite: false,
@@ -815,6 +999,21 @@ export class FinalArtwork {
     backdrop.frustumCulled = false;
     backdrop.renderOrder = -2;
     this.scene.add(backdrop);
+
+    this.postMaterial = new THREE.ShaderMaterial({
+      vertexShader: postVertex,
+      fragmentShader: postFragment,
+      uniforms: {
+        uSceneTex: { value: this.sceneTarget.texture },
+        uBlueNoiseTex: { value: this.blueNoiseTex },
+        uResolution: { value: new THREE.Vector2(1280, 800) },
+      },
+      depthTest: false,
+      depthWrite: false,
+    });
+    const postQuad = new THREE.Mesh(this.postGeometry, this.postMaterial);
+    postQuad.frustumCulled = false;
+    this.postScene.add(postQuad);
 
     this.bodyMaterial = new THREE.ShaderMaterial({
       vertexShader: bodyVertex,
@@ -833,6 +1032,7 @@ export class FinalArtwork {
         uBandDensity: { value: 2.4 },
         uKeyHue: { value: this.colorEngine.resolvedFilmHue },
         uRainbowFlash: { value: 0 },
+        uColorlessCover: { value: this.colorEngine.isColorlessCover ? 1 : 0 },
         uInflation: { value: this.inflationPos },
         uSquashMin: { value: this.tunables.squashMin },
         uSymmetryB: { value: this.symmetryB },
@@ -854,22 +1054,7 @@ export class FinalArtwork {
     body.renderOrder = 0;
     this.scene.add(body);
 
-    let s = 0x42c9b117;
-    const rand = () => {
-      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-      return s / 4294967296;
-    };
-    const pigments = new Float32Array(GRAIN_COUNT);
-    for (let i = 0; i < GRAIN_COUNT; i += 1) {
-      this.grainUv[i * 3] = 0.08 + rand() * 0.84;
-      this.grainUv[i * 3 + 1] = 0.08 + rand() * 0.84;
-      this.grainUv[i * 3 + 2] = 0;
-      this.grainSeed[i * 3] = rand();
-      this.grainSeed[i * 3 + 1] = rand();
-      this.grainSeed[i * 3 + 2] = rand();
-      const p = rand();
-      pigments[i] = p < 0.36 ? 0 : p < 0.68 ? 1 : p < 0.88 ? 2 : 3;
-    }
+    const pigments = this.seedGrains();
     this.grainGeometry.setAttribute('position', new THREE.BufferAttribute(this.grainUv, 3).setUsage(THREE.DynamicDrawUsage));
     this.grainGeometry.setAttribute('aSeed', new THREE.BufferAttribute(this.grainSeed, 3));
     this.grainGeometry.setAttribute('aPigment', new THREE.BufferAttribute(pigments, 1));
@@ -953,25 +1138,21 @@ export class FinalArtwork {
         let lo = 0, hi = Math.min(1 / Math.max(Math.abs(cx), 0.001), 1 / Math.max(Math.abs(cy), 0.001));
         for (let j = 0; j < 12; j += 1) {
           const r = (lo + hi) * 0.5, x = cx * r, y = cy * r;
-          const waist = 1 + 0.12 * Math.sin(y * 2.6 + 0.55) - 0.08 * y;
-          const dCrest = Math.hypot(x / waist + 0.05 * Math.sin(y * 1.9 - 0.4), y * 0.96 - 0.035 * x);
+          const waist = 1 + 0.22 * Math.sin(y * 2.6 + 0.55) - 0.14 * y;
+          const dCrest = Math.hypot(x / waist + 0.09 * Math.sin(y * 1.9 - 0.4), y * 0.92 - 0.06 * x);
           const d = r * (1 - easeI) + dCrest * easeI;
           if (d < 0.83) lo = r; else hi = r;
         }
         const r = (lo + hi) * 0.5, x = cx * r, y = cy * r;
         const mask = 1 - smoothstepJS(0.66, 0.88, 0.83);
-        const drape = Math.sin(x * 2.4 - y * 1.8 + 0.6) * 0.13 * mask * easeI;
+        const drape = Math.sin(x * 2.4 - y * 1.8 + 0.6) * 0.24 * mask * easeI;
         const waveA = Math.sin(angle * 2 + this.elapsed * 0.44) * Math.cos(angle * 3 - this.elapsed * 0.31);
         const waveB = Math.sin(angle * 5 - this.elapsed * 0.37 + 1.4) * 0.45;
-        const morph = clamp(
-          1 + smoothstepJS(0.20, 0.86, r) * mask * easeI * (waveA * 0.018 + waveB * 0.008 + this.bassMass * 0.010),
-          0.97,
-          1.018,
-        );
+        const morph = 1 + smoothstepJS(0.20, 0.86, r) * mask * easeI * (waveA * 0.052 + waveB * 0.022 + this.bassMass * 0.032);
         this.hoverPoint.set(
-          (x * 1.48 + Math.sin(y * 2.2 + drape * 1.8) * 0.07 * mask * easeI) * morph * breath,
-          ((y * 1.54 + Math.cos(x * 2 - drape * 1.5) * 0.05 * mask * easeI) * morph + 0.03 * easeI) * breath,
-          (Math.cos(Math.min(r * 1.12, Math.PI * 0.5)) * 0.52 + drape) * zScale * breath,
+          (x * 1.48 + Math.sin(y * 2.2 + drape * 1.8) * 0.16 * mask * easeI) * morph * breath,
+          ((y * (1.54 + 0.04 * easeI) + Math.cos(x * 2 - drape * 1.5) * 0.12 * mask * easeI) * morph + 0.06 * easeI) * breath,
+          (Math.cos(Math.min(r * 1.12, Math.PI * 0.5)) * (0.52 + 0.10 * easeI) + drape) * zScale * breath,
         ).project(this.camera);
         this.hoverOutline[i].set((this.hoverPoint.x + 1) * 0.5 * w, (this.hoverPoint.y + 1) * 0.5 * h);
       }
@@ -1000,6 +1181,7 @@ export class FinalArtwork {
     this.tempoEstimates = analysis?.tempoEstimates ?? [];
     this.rmsTimes = analysis?.features?.times ?? [];
     this.rmsValues = analysis?.features?.rms ?? [];
+    this.brightnessValues = analysis?.features?.brightness ?? [];
     if (this.rmsValues.length > 8) {
       const sorted = [...this.rmsValues].sort((a, b) => a - b);
       this.rmsLow = sorted[Math.floor(sorted.length * 0.12)] ?? 0.02;
@@ -1081,16 +1263,160 @@ export class FinalArtwork {
 
   setPaused(paused: boolean) {
     this.paused = paused;
+    if (!paused) this.frozenAtTime = null;
+  }
+
+  private seedGrains(): Float32Array {
+    let s = 0x42c9b117;
+    const rand = () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+    const pigments = new Float32Array(GRAIN_COUNT);
+    for (let i = 0; i < GRAIN_COUNT; i += 1) {
+      this.grainUv[i * 3] = 0.08 + rand() * 0.84;
+      this.grainUv[i * 3 + 1] = 0.08 + rand() * 0.84;
+      this.grainUv[i * 3 + 2] = 0;
+      this.grainSeed[i * 3] = rand();
+      this.grainSeed[i * 3 + 1] = rand();
+      this.grainSeed[i * 3 + 2] = rand();
+      const p = rand();
+      pigments[i] = p < 0.36 ? 0 : p < 0.68 ? 1 : p < 0.88 ? 2 : 3;
+    }
+    this.grainVel.fill(0);
+    this.grainVelZ.fill(0);
+    return pigments;
+  }
+
+  private sampleCurveAt(values: number[], time: number, fallback: number): number {
+    if (!this.rmsTimes.length || values.length !== this.rmsTimes.length) return fallback;
+    let lo = 0;
+    let hi = this.rmsTimes.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.rmsTimes[mid] < time) lo = mid + 1;
+      else hi = mid;
+    }
+    return values[lo] ?? fallback;
+  }
+
+  /**
+   * Deterministic freeze at a fixed song timestamp & inflation state so screenshots
+   * can be compared identically across commits.
+   */
+  freezeAtMoment(playbackTime: number, inflation = 1.0) {
+    const t = Math.max(0, playbackTime);
+    const targetI = clamp(inflation);
+    this.paused = true;
+    this.frozenAtTime = t;
+
+    this.elapsed = t;
+    this.flowTime = t * 0.25 * (0.4 + this.settings.flowStrength * 0.75);
+    this.inflationPos = targetI;
+    this.targetInflation = targetI;
+    this.inflationVel = 0;
+    this.sectionLatchedHigh = targetI >= 0.5;
+
+    const bpm = this.bpmAt(t);
+    const beatDuration = bpm > 30 ? 60 / bpm : 0.5;
+
+    // Reconstruct chroma skeleton deterministically around timestamp t.
+    this.tracker = new ChromaSpringTracker();
+    const warmupDt = 1 / 60;
+    for (let step = 0; step < 36; step += 1) {
+      const sampleT = Math.max(0, t - (35 - step) * warmupDt);
+      this.tracker.update(warmupDt, true, this.signature, sampleT, []);
+    }
+
+    // Reconstruct 3-layer color state deterministically from 0..t.
+    this.colorEngine.reset(this.signature);
+    const secEnergy = this.sectionEnergyAt(t);
+    const rawRms = this.sampleCurveAt(this.rmsValues, t, secEnergy);
+    const normRms = this.rmsValues.length > 8
+      ? clamp((rawRms - this.rmsLow) / Math.max(1e-4, this.rmsHigh - this.rmsLow))
+      : secEnergy;
+    const rawBright = this.sampleCurveAt(this.brightnessValues, t, 0.52);
+
+    const colorStep = 0.25;
+    for (let ct = 0; ct <= t; ct += colorStep) {
+      const ce = this.sectionEnergyAt(ct);
+      const cb = this.sampleCurveAt(this.brightnessValues, ct, 0.45);
+      const cbpm = this.bpmAt(ct);
+      const cBeat = cbpm > 30 ? 60 / cbpm : 0.5;
+      this.colorEngine.update(colorStep, true, this.signature, ct, ce, cb, cBeat);
+    }
+
+    const influence = Math.min(1.3, this.settings.audioInfluence);
+    this.energy = clamp(Math.max(normRms, secEnergy * 0.75) * influence, 0.22, 0.95);
+    this.bassMass = clamp(this.energy * 0.86, 0.18, 0.85);
+    this.brightness = clamp(rawBright, 0.20, 0.92);
+    this.iridescence = 0;
+    this.grainScatter = 0;
+    this.pendingGrainBurst = 0;
+    this.loudnessScale = 0.14 + this.energy * 1.25;
+    this.breathScalePos = 1.0 + Math.sin(t * 0.85) * 0.018 * targetI;
+    this.breathScaleVel = 0;
+
+    const { tension, tilt } = harmonicTension(this.tracker.amps);
+    this.smoothTension = tension;
+    this.smoothTilt = tilt;
+    this.symmetryB = 1.0 + (tilt >= 0 ? 1 : -1) * tension * this.tunables.bRange;
+
+    const sec = sectionAt(this.signature, t);
+    const snapped = sec && sec.toneConfidence >= 0.28
+      ? Math.round(sec.toneAngle / (Math.PI / 6)) * (Math.PI / 6)
+      : 0;
+    this.targetKeyAngle = snapped;
+    this.keyAnglePos = snapped;
+    this.keyAngleVel = 0;
+    this.kickPos = 0;
+    this.kickVel = 0;
+    this.driftAngle = ((Math.PI * 2) / (24 * 4 * beatDuration)) * this.tunables.driftSpeed * 0.55 * t;
+    this.patternAngle = this.keyAnglePos + this.driftAngle;
+    this.prevPatternAngle = this.patternAngle;
+
+    this.seedGrains();
+    this.grainGridDirty = true;
+    this.rebuildGrainGridIfNeeded();
+    for (let step = 0; step < 24; step += 1) {
+      this.stepGrains(1 / 60);
+    }
+    this.bakeField();
+    this.syncUniformsAndCamera(0);
+    this.renderFrame();
+    this.drawLensHud();
+    this.frameTimeCount = 0;
+    this.frameTimeCursor = 0;
+    this.warmupFrames = 4;
+    this.previousNow = performance.now();
   }
 
   setShowFps(visible: boolean) {
     this.showFps = visible;
   }
 
+  getPerfStats() {
+    return {
+      fps: this.displayedFps,
+      avgFps: this.avgFps,
+      low1PctFps: this.low1PctFps,
+      dpr: this.activeDpr,
+      msaaSamples: this.msaaSamples,
+    };
+  }
+
+  private renderFrame() {
+    this.renderer.setRenderTarget(this.sceneTarget);
+    this.renderer.render(this.scene, this.camera);
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.postScene, this.postCamera);
+  }
+
   private resize = () => {
     const w = Math.max(1, this.host.clientWidth);
     const h = Math.max(1, this.host.clientHeight);
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.dprCap);
+    this.activeDpr = dpr;
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
 
@@ -1101,14 +1427,16 @@ export class FinalArtwork {
     this.lensCanvas.height = Math.round(h * dpr);
     this.lensCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pixelW = this.renderer.domElement.width;
-    const pixelH = this.renderer.domElement.height;
+    const pixelW = Math.max(1, this.renderer.domElement.width);
+    const pixelH = Math.max(1, this.renderer.domElement.height);
+    this.sceneTarget.setSize(pixelW, pixelH);
     (this.bodyMaterial.uniforms.uResolution.value as THREE.Vector2).set(pixelW, pixelH);
+    (this.postMaterial.uniforms.uResolution.value as THREE.Vector2).set(pixelW, pixelH);
     this.backdropMaterial.uniforms.uAspect.value = w / h;
     this.grainMaterial.uniforms.uPixels.value = pixelH;
 
     this.bakeField();
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
   };
 
   private bakeField() {
@@ -1202,9 +1530,11 @@ export class FinalArtwork {
       let vx = this.grainVel[o2];
       let vy = this.grainVel[o2 + 1];
 
-      if (bodyDist > 0.96 || u < 0.03 || u > 0.97 || v < 0.03 || v > 0.97) {
+      const reseedLimit = 0.96 + 0.03 * easeI;
+      const uvBound = 0.03 - 0.01 * easeI;
+      if (bodyDist > reseedLimit || u < uvBound || u > 1 - uvBound || v < uvBound || v > 1 - uvBound) {
         const ang = s0 * 6.28318 + this.elapsed * 1.7 + i * 0.013;
-        const rad = Math.sqrt(s1) * (0.28 + 0.12 * sandSettled);
+        const rad = Math.sqrt(s1) * (0.30 + 0.10 * sandSettled);
         u = 0.5 + Math.cos(ang) * rad;
         v = 0.5 + Math.sin(ang) * rad;
         vx = 0;
@@ -1312,12 +1642,21 @@ export class FinalArtwork {
       ctx.font = '500 10px "SFMono-Regular", Consolas, monospace';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.fillText(`${this.displayedFps} FPS`, x0, 72);
+      ctx.fillText(
+        `${this.displayedFps} FPS  AVG ${this.avgFps}  1% LOW ${this.low1PctFps}  DPR ${this.activeDpr.toFixed(2)}  MSAA ${this.msaaSamples}x`,
+        x0,
+        72,
+      );
 
       const deg = Math.round((((this.patternAngle * 180) / Math.PI) % 360 + 360) % 360);
+      const frozenLabel = this.frozenAtTime !== null
+        ? `  FROZEN ${this.frozenAtTime.toFixed(1)}s`
+        : this.paused
+          ? '  FROZEN'
+          : '';
       ctx.fillStyle = 'rgba(245, 242, 235, 0.68)';
       ctx.fillText(
-        `I ${this.inflationPos.toFixed(2)}  TGT ${this.targetInflation.toFixed(2)}  B ${this.symmetryB.toFixed(2)}  ANG ${deg}°`,
+        `I ${this.inflationPos.toFixed(2)}  TGT ${this.targetInflation.toFixed(2)}  B ${this.symmetryB.toFixed(2)}  ANG ${deg}°${frozenLabel}`,
         x0,
         88,
       );
@@ -1423,10 +1762,49 @@ export class FinalArtwork {
     const dt = Math.min(rawDt, 0.05);
     this.previousNow = now;
 
+    if (this.warmupFrames > 0) {
+      this.warmupFrames -= 1;
+    } else if (rawDt > 0 && rawDt < 0.25) {
+      const ms = rawDt * 1000;
+      this.frameTimesMs[this.frameTimeCursor] = ms;
+      this.frameTimeCursor = (this.frameTimeCursor + 1) % PERF_WINDOW;
+      this.frameTimeCount = Math.min(PERF_WINDOW, this.frameTimeCount + 1);
+
+      const nativeDpr = window.devicePixelRatio || 1;
+      if (nativeDpr > FALLBACK_PIXEL_RATIO) {
+        if (ms > 18.5) {
+          this.overBudgetSec += rawDt;
+          this.underBudgetSec = 0;
+          if (this.overBudgetSec >= 1.0 && this.dprCap > FALLBACK_PIXEL_RATIO) {
+            this.dprCap = FALLBACK_PIXEL_RATIO;
+            this.overBudgetSec = 0;
+            this.resize();
+          }
+        } else if (ms <= 15.5) {
+          this.underBudgetSec += rawDt;
+          this.overBudgetSec = 0;
+          if (this.underBudgetSec >= 2.0 && this.dprCap < MAX_PIXEL_RATIO) {
+            this.dprCap = MAX_PIXEL_RATIO;
+            this.underBudgetSec = 0;
+            this.resize();
+          }
+        }
+      }
+    }
+
     this.fpsAccum += rawDt;
     this.fpsFrames += 1;
     if (this.fpsAccum >= 0.4) {
       this.displayedFps = Math.max(1, Math.round(this.fpsFrames / this.fpsAccum));
+      if (this.frameTimeCount > 0) {
+        let sum = 0;
+        const sample = Array.from(this.frameTimesMs.subarray(0, this.frameTimeCount));
+        for (let i = 0; i < sample.length; i += 1) sum += sample[i];
+        this.avgFps = Math.max(1, Math.round(1000 / Math.max(1, sum / sample.length)));
+        sample.sort((a, b) => a - b);
+        const p99Ms = sample[Math.min(sample.length - 1, Math.floor(sample.length * 0.99))];
+        this.low1PctFps = Math.max(1, Math.round(1000 / Math.max(1, p99Ms)));
+      }
       this.fpsAccum = 0;
       this.fpsFrames = 0;
     }
@@ -1434,7 +1812,7 @@ export class FinalArtwork {
     const features = this.audioSource?.sample();
     if (this.paused) {
       this.updateLensHover(dt);
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       this.drawLensHud();
       return;
     }
@@ -1532,7 +1910,9 @@ export class FinalArtwork {
     const omegaBreath = 11.0;
     const breathAcc = -omegaBreath * omegaBreath * (this.breathScalePos - this.breathTarget) - 2 * omegaBreath * this.breathScaleVel;
     this.breathScaleVel += breathAcc * dt;
-    this.breathScalePos = clamp(this.breathScalePos + this.breathScaleVel * dt, 0.985, 1.015);
+    const minBreath = 0.985 - 0.025 * easeI;
+    const maxBreath = 1.015 + 0.030 * easeI;
+    this.breathScalePos = clamp(this.breathScalePos + this.breathScaleVel * dt, minBreath, maxBreath);
 
     // 6. Low-end mass & brightness.
     const targetBass = playing && features ? clamp(features.bass * Math.min(1.3, influence)) : 0.14;
@@ -1580,6 +1960,18 @@ export class FinalArtwork {
     this.stepGrains(dt);
     this.bakeField();
 
+    const targetLoudness = 0.14 + this.energy * 1.25 + this.iridescence * 1.15;
+    this.loudnessScale += (targetLoudness - this.loudnessScale) * (1 - Math.exp(-dt * 12.0));
+
+    this.syncUniformsAndCamera(downbeatNow);
+    this.updateLensHover(dt);
+
+    this.renderFrame();
+    this.drawLensHud();
+  };
+
+  private syncUniformsAndCamera(downbeatNow: number) {
+    const easeI = this.inflationPos * this.inflationPos * (3.0 - 2.0 * this.inflationPos);
     const swellStrength = (0.14 + this.bassMass * 0.22 + this.energy * 0.16) * (0.45 + this.settings.flowStrength * 0.55);
 
     const bu = this.backdropMaterial.uniforms;
@@ -1587,11 +1979,8 @@ export class FinalArtwork {
     for (let i = 0; i < 5; i += 1) {
       bgUniforms[i].copy(this.colorEngine.nextInkSlots[i]);
     }
-    bu.uBreathScale.value = 1 + (this.breathScalePos - 1) * easeI;
-    bu.uEnergy.value = this.energy * (0.35 + 0.65 * easeI) + downbeatNow * 0.08;
+    bu.uEnergy.value = this.energy * (0.35 + 0.65 * easeI) + downbeatNow * 0.08 * (1 - easeI);
 
-    const targetLoudness = 0.14 + this.energy * 1.25 + this.iridescence * 1.15;
-    this.loudnessScale += (targetLoudness - this.loudnessScale) * (1 - Math.exp(-dt * 12.0));
     const bandDensity = 3.2 + harmonicComplexity(this.tracker.amps) * 5.6;
 
     const mu = this.bodyMaterial.uniforms;
@@ -1618,6 +2007,7 @@ export class FinalArtwork {
     mu.uBandDensity.value = bandDensity;
     mu.uKeyHue.value = this.colorEngine.resolvedFilmHue;
     mu.uRainbowFlash.value = this.colorEngine.rainbowFlash;
+    mu.uColorlessCover.value = this.colorEngine.isColorlessCover ? 1 : 0;
     mu.uInflation.value = this.inflationPos;
     mu.uSquashMin.value = this.tunables.squashMin;
     mu.uSymmetryB.value = this.symmetryB;
@@ -1635,18 +2025,14 @@ export class FinalArtwork {
     gu.uBrightness.value = this.brightness;
     gu.uEnergy.value = this.energy;
 
-    // Step 2: Top-down perpendicular plate view at I=0, tilting into baseline 3/4 view without zooming closer.
+    // Top-down perpendicular plate view at I=0, smoothly reaching "new resonance" 3/4 framing at I=1.
     const tiltGain = easeI * this.tunables.cameraTiltRange;
-    const orbitAngle = Math.sin(this.elapsed * 0.16) * 0.18 * tiltGain;
-    const camY = -0.10 + (-0.20 + Math.cos(this.elapsed * 0.12) * 0.10) * tiltGain;
-    const camDist = 5.20;
+    const orbitAngle = Math.sin(this.elapsed * 0.16) * (0.18 + 0.04 * easeI) * tiltGain;
+    const camY = -0.10 + (-0.24 + Math.cos(this.elapsed * 0.12) * 0.14) * tiltGain;
+    const camDist = 5.20 - (0.20 + this.energy * 0.24) * easeI;
     this.camera.position.set(Math.sin(orbitAngle) * camDist, camY, Math.cos(orbitAngle) * camDist);
     this.camera.lookAt(0, -0.10, 0);
-    this.updateLensHover(dt);
-
-    this.renderer.render(this.scene, this.camera);
-    this.drawLensHud();
-  };
+  }
 
   dispose() {
     this.disposed = true;
@@ -1657,6 +2043,10 @@ export class FinalArtwork {
     this.bakeTarget.dispose();
     this.bakeGeometry.dispose();
     this.bakeMaterial.dispose();
+    this.sceneTarget.dispose();
+    this.blueNoiseTex.dispose();
+    this.postGeometry.dispose();
+    this.postMaterial.dispose();
     this.backdropGeometry.dispose();
     this.backdropMaterial.dispose();
     this.bodyGeometry.dispose();

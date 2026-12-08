@@ -148,12 +148,34 @@ export function paletteFromPixels(pixels: Uint8ClampedArray) {
   };
 }
 
+async function loadDecodableImage(source: string): Promise<HTMLImageElement> {
+  const decodeUrl = async (url: string) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.crossOrigin = 'anonymous';
+    img.src = url;
+    await img.decode();
+    return img;
+  };
+
+  try {
+    return await decodeUrl(source);
+  } catch (err) {
+    // Remote artwork may already be cached without CORS headers from an <img> preview.
+    if (!/^https?:\/\//i.test(source)) throw err;
+    const response = await fetch(source, { mode: 'cors', cache: 'reload' });
+    if (!response.ok) throw err;
+    const blobUrl = URL.createObjectURL(await response.blob());
+    try {
+      return await decodeUrl(blobUrl);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+}
+
 export async function analyzeCover(source: string): Promise<CoverVisualProfile> {
-  const image = new Image();
-  image.decoding = 'async';
-  image.crossOrigin = 'anonymous';
-  image.src = source;
-  await image.decode();
+  const image = await loadDecodableImage(source);
 
   const aspect = image.naturalWidth / image.naturalHeight;
   const width = aspect >= 1 ? MAP_SIZE : Math.max(1, Math.round(MAP_SIZE * aspect));

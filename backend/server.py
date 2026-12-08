@@ -45,8 +45,16 @@ FEATURED_DISPLAY = {
     "91av0": ("Neon Jungle", "CloZee"),
 }
 FEATURED_CACHE_SECONDS = 15 * 60
+ARTWORK_MIRROR_HOSTS = (
+    "https://audius-content-4.figment.io",
+    "https://validator.stuffisup.com",
+    "https://val012.open-audio-validator.com",
+)
+MAX_ARTWORK_BYTES = 5 * 1024 * 1024
 _featured_cache: tuple[float, list[dict]] | None = None
 _featured_lock = Lock()
+_artwork_cache: dict[str, tuple[str, bytes]] = {}
+_artwork_lock = Lock()
 
 
 def audius_request(path: str, params: dict[str, str] | None = None):
@@ -68,16 +76,68 @@ def track_summary(track: dict, *, require_artwork: bool = False) -> dict | None:
         return None
     if not (track.get("access") or {}).get("stream", track.get("is_streamable", False)):
         return None
-    artwork = (track.get("artwork") or {}).get("480x480")
+    artwork_obj = track.get("artwork") or {}
+    artwork = artwork_obj.get("480x480")
     if require_artwork and (not isinstance(artwork, str) or not artwork.startswith("https://")):
         return None
+    proxied_artwork = None
+    if isinstance(artwork, str) and artwork.startswith("https://"):
+        mirrors = artwork_obj.get("mirrors")
+        mirror = mirrors[0] if isinstance(mirrors, list) and mirrors and isinstance(mirrors[0], str) else ""
+        params = {"src": artwork}
+        if mirror.startswith("https://"):
+            params["mirror"] = mirror
+        proxied_artwork = f"/api/library/artwork?{urlencode(params)}"
     return {
         "id": track_id,
         "title": track.get("title") or "Untitled",
         "artist": (track.get("user") or {}).get("name") or "Unknown artist",
-        "artwork": artwork,
+        "artwork": proxied_artwork,
         "duration": track.get("duration", 0),
     }
+
+
+def fetch_artwork_bytes(src: str, mirror: str = "") -> tuple[str, bytes] | None:
+    with _artwork_lock:
+        cached = _artwork_cache.get(src)
+        if cached:
+            return cached
+
+    candidates: list[str] = []
+    parsed = urlsplit(src)
+    if parsed.path.startswith("/content/"):
+        for host in ARTWORK_MIRROR_HOSTS:
+            candidates.append(f"{host}{parsed.path}")
+    if mirror.startswith("https://") and parsed.path.startswith("/content/"):
+        candidates.append(f"{mirror.rstrip('/')}{parsed.path}")
+    candidates.append(src)
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            req = Request(candidate, headers={
+                "User-Agent": "Resonance/0.1 (+local visual study)",
+                "Accept": "image/*,*/*;q=0.8",
+            })
+            with urlopen(req, timeout=8) as response:
+                content_type = response.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+                if not content_type.startswith("image/"):
+                    continue
+                data = response.read(MAX_ARTWORK_BYTES + 1)
+                if not data or len(data) > MAX_ARTWORK_BYTES:
+                    continue
+                entry = (content_type, data)
+                with _artwork_lock:
+                    if len(_artwork_cache) > 120:
+                        _artwork_cache.clear()
+                    _artwork_cache[src] = entry
+                return entry
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+            continue
+    return None
 
 
 def featured_tracks() -> list[dict]:
@@ -94,12 +154,6 @@ def featured_tracks() -> list[dict]:
                     summary = track_summary(future.result(), require_artwork=True)
                     if summary:
                         summary["title"], summary["artist"] = FEATURED_DISPLAY[track_id]
-                        # Audius rotates artwork hosts, and some returned hosts
-                        # do not serve the image. Use the verified content mirror
-                        # for this curated gallery and its canvas cover profile.
-                        artwork_path = urlsplit(summary["artwork"]).path
-                        if artwork_path.startswith("/content/"):
-                            summary["artwork"] = f"https://v.monophonic.digital{artwork_path}"
                         found[track_id] = summary
                 except (HTTPError, URLError, TimeoutError, KeyError, ValueError) as error:
                     print(f"[resonance-local] featured track {track_id} unavailable: {error}")
@@ -134,6 +188,25 @@ class Handler(BaseHTTPRequestHandler):
                 with audius_request("/tracks/search", {"query": query, "limit": "14"}) as response:
                     tracks = json.load(response).get("data", [])
                 self._json(200, {"tracks": [summary for track in tracks if (summary := track_summary(track))]})
+                return
+            if url.path == "/api/library/artwork":
+                src = params.get("src", [""])[0]
+                mirror = params.get("mirror", [""])[0]
+                if not src.startswith("https://"):
+                    self._json(400, {"error": "Invalid artwork URL."})
+                    return
+                fetched = fetch_artwork_bytes(src, mirror)
+                if not fetched:
+                    self._json(502, {"error": "Track artwork is unavailable."})
+                    return
+                content_type, data = fetched
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if url.path == "/api/library/audio":
                 track_id = params.get("id", [""])[0]
