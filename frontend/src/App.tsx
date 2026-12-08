@@ -41,6 +41,14 @@ const TEST_PRESETS = {
     audioUrl: '/assets/nirvana-teen-spirit.mp3',
     filename: 'nirvana-teen-spirit.mp3',
   },
+  dtmf: {
+    title: 'DtMF', artist: 'BAD BUNNY', coverUrl: '/assets/dtmf-cover.jpg',
+    coverAlt: 'Debí Tirar Más Fotos album cover', audioUrl: '/assets/bad-bunny-dtmf.mp3', filename: 'bad-bunny-dtmf.mp3',
+  },
+  starburster: {
+    title: 'Starburster', artist: 'FONTAINES D.C.', coverUrl: '/assets/starburster-cover.jpg',
+    coverAlt: 'Romance album cover', audioUrl: '/assets/fontaines-starburster.mp3', filename: 'fontaines-starburster.mp3',
+  },
 } as const;
 
 const initialSettings: ArtworkSettings = { movement: 1.25, speed: 1, particleSize: 2, mouseForce: 0.2, flowStrength: 0.8, persistence: 0.94, ribbonThickness: 1, audioInfluence: 1.5 };
@@ -79,7 +87,7 @@ export default function App() {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const [titleLayout, setTitleLayout] = useState<{ fontSize: number | null; wrap: boolean }>({ fontSize: null, wrap: false });
   const audioFileRef = useRef<File | null>(null);
-  const presetFilesRef = useRef<Partial<Record<'strokes' | 'nirvana', File>>>({});
+  const presetFilesRef = useRef<Partial<Record<keyof typeof TEST_PRESETS, File>>>({});
   const autoLoadedRef = useRef(false);
   const analysisPromiseRef = useRef<Promise<boolean> | null>(null);
   const selectionIdRef = useRef(0);
@@ -493,7 +501,7 @@ export default function App() {
     }
   };
 
-  const selectTestPreset = async (preset: 'strokes' | 'nirvana', autoPlay = true) => {
+  const selectTestPreset = async (preset: keyof typeof TEST_PRESETS, autoPlay = true) => {
     const spec = TEST_PRESETS[preset];
     const selectionId = ++selectionIdRef.current;
     libraryAbortRef.current?.abort();
@@ -746,16 +754,6 @@ export default function App() {
             <a href="/canvas" aria-current="page" onClick={(event) => event.preventDefault()}>CANVAS</a>
             <a href="/#about" onClick={(event) => { event.preventDefault(); showLanding('about'); }}>ABOUT</a>
           </nav>
-          <aside className="final-song-presets" aria-label="Test song presets">
-          <div className="test-track-presets final-preset-pills" role="group" aria-label="Test song presets">
-            <button type="button" aria-pressed={coverUrl === '/assets/cover1.jpeg'} onClick={() => void selectTestPreset('strokes')} disabled={loadingTrack}>
-              THE ADULTS ARE TALKING
-            </button>
-            <button type="button" aria-pressed={coverUrl === '/assets/nirvana-cover.jpg'} onClick={() => void selectTestPreset('nirvana')} disabled={loadingTrack}>
-              SMELLS LIKE TEEN SPIRIT
-            </button>
-          </div>
-          </aside>
         </header>
 
         <section className="final-bottom-hud" aria-label="Now playing controls">
@@ -944,14 +942,6 @@ export default function App() {
               {audioPlaying ? <Pause size={12} strokeWidth={1.8} /> : analyzing ? null : <Play size={12} strokeWidth={1.8} />}
               <span>{loadingTrack ? 'LOADING…' : analyzing ? 'ANALYZING…' : audioPlaying ? 'PAUSE' : 'PLAY'}</span>
             </button>
-            <div className="test-track-presets" role="group" aria-label="Test song presets">
-              <button type="button" aria-pressed={coverUrl === '/assets/cover1.jpeg'} onClick={() => void selectTestPreset('strokes')} disabled={loadingTrack}>
-                THE ADULTS ARE TALKING
-              </button>
-              <button type="button" aria-pressed={coverUrl === '/assets/nirvana-cover.jpg'} onClick={() => void selectTestPreset('nirvana')} disabled={loadingTrack}>
-                SMELLS LIKE TEEN SPIRIT
-              </button>
-            </div>
             {mode === 'flow04' && <>
               <span className="painting-note">
                 FLOW 04 · {flow04Debug ? `${flow04Debug.phaseName} · ${formatClock(flow04Debug.time)}` : 'PANEL 04 × RESONANCE'}
@@ -1177,7 +1167,7 @@ export default function App() {
           </button>
         </div>
       </footer>
-    </main> : <LandingPage onEnter={enterArtwork} onOpenArtwork={openCanvas} />}
+    </main> : <LandingPage onEnter={enterArtwork} onOpenArtwork={openCanvas} onSelectPick={(pick) => { void selectTestPreset(pick); openCanvas(); }} />}
       <audio
         ref={audioElementRef}
         onLoadedMetadata={(event) => {

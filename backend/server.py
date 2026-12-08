@@ -10,10 +10,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -29,21 +30,41 @@ TRACK_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # Featured tracks span contrasting genres for visual and audio comparison.
 # Metadata is refreshed from Audius; stream availability can change separately.
 FEATURED_TRACK_IDS = (
-    "JGOYk",    # The Master — Metalsix (metal)
-    "bKVP9Wy",  # Jazz Funk In Da House — Ljazz (instrumental jazz funk)
-    "amP5r",    # Dream (Instrumental) — Iration (reggae)
-    "laR8A",    # Psychedelic Science — Marshmalien
     "y232E",    # That's House Music — Arnold & Lane
-    "91av0",    # Neon Jungle — CloZee (melodic electronic)
+    "JajjkjY",  # ROVA - Body Rock — Coop Records (yellow car)
+    "DvpNO",    # YOU GON LEARN SOME JAZZ TODAY — Masego
+    "NYNXp",    # MF DOOM - GREAT DAY_KB EDIT — kennybeats
+    "mWB22",    # Ambient Snow — Blop
+    "35MjE",    # beach house. — Ryan Little
+    "q4Wobxb",  # Breaking Jazz — Ljazz
+    "WNw26Qo",  # Dancin Around — Domino
+    "BJ1poQ9",  # Ninja Tune, Jayda G - Both Of Us — Coop Records
+    "w6ylbAk",  # Sully- No Signal — Domino
+    "92jww",    # Clair de Lune — RAC
+    "PV4v5",    # Open Arms ft Jamie A — MJ Cole
+    "wGmQzX2",  # Fred again.. - Kammy — camoufly
+    "PQaPJ4J",  # Thinkin Bout U — JAMIE BROWN
+    "WkJQKbk",  # RADIO HEAD — Nocturnal
+    "Pj8kpop",  # Harrison First - Warm Embrace — Coop Records
+    "No6dRq0",  # LISTEN, JULIA — ego n friends
+    "NPVP75w",  # stoop noise - turnstyle — stoop noise
+    "zVkjP",    # Guilty — Kasra
+    "nl8QO",    # March 10th (a khruangbin flip.) — AbJo
+    "w2RvANW",  # Tame Impala - Obsolete — Sasha Rome
+    "oaxpd",    # Lay it all on the Line — MJ Cole
+    "ENj5R",    # Fred Again.. ft. The Blessed Madonna — Jazcardan
+    "L5W36",    # Nolite + Enlia - Quicksand — Enlia
+    "bdONW",    # bonobo - migration — hawk.
+    "NQvGN",    # FORGET — Shantell Martin
+    "wQQ5bjK",  # KAYTRANADA - LITE SPOTS — camoufly
+    "YR0Zv",    # How Did I Get Here — ODESZA
+    "GVGyl",    # Sad Enough — Blake Tree
+    "E2klM",    # Monsterea — Sleep Powder
 )
 FEATURED_DISPLAY = {
-    "JGOYk": ("The Master", "Metalsix"),
-    "bKVP9Wy": ("Jazz Funk In Da House", "Ljazz"),
-    "amP5r": ("Dream (Instrumental)", "Iration"),
-    "laR8A": ("Psychedelic Science", "Marshmalien"),
     "y232E": ("That's House Music", "Arnold & Lane"),
-    "91av0": ("Neon Jungle", "CloZee"),
 }
+COLLECTION_SIZE = 30
 FEATURED_CACHE_SECONDS = 15 * 60
 ARTWORK_MIRROR_HOSTS = (
     "https://audius-content-4.figment.io",
@@ -54,11 +75,14 @@ MAX_ARTWORK_BYTES = 5 * 1024 * 1024
 _featured_cache: tuple[float, list[dict]] | None = None
 _featured_lock = Lock()
 _artwork_cache: dict[str, tuple[str, bytes]] = {}
+_artwork_inflight: dict[str, Event] = {}
 _artwork_lock = Lock()
 
 
-def audius_request(path: str, params: dict[str, str] | None = None):
-    query = urlencode({**(params or {}), "app_name": AUDIUS_APP})
+def audius_request(path: str, params: dict[str, str] | Sequence[tuple[str, str]] | None = None):
+    pairs = list(params.items()) if isinstance(params, dict) else list(params or ())
+    pairs.append(("app_name", AUDIUS_APP))
+    query = urlencode(pairs)
     return urlopen(Request(f"{AUDIUS_API}{path}?{query}", headers={
         "User-Agent": "Resonance/0.1 (+local visual study)",
         "Accept": "application/json, audio/mpeg, */*",
@@ -68,6 +92,11 @@ def audius_request(path: str, params: dict[str, str] | None = None):
 def audius_track(track_id: str) -> dict:
     with audius_request(f"/tracks/{track_id}") as response:
         return json.load(response)["data"]
+
+
+def audius_tracks_batch(track_ids: Sequence[str]) -> list[dict]:
+    with audius_request("/tracks", [("id", tid) for tid in track_ids]) as response:
+        return json.load(response).get("data", [])
 
 
 def track_summary(track: dict, *, require_artwork: bool = False) -> dict | None:
@@ -98,66 +127,116 @@ def track_summary(track: dict, *, require_artwork: bool = False) -> dict | None:
 
 
 def fetch_artwork_bytes(src: str, mirror: str = "") -> tuple[str, bytes] | None:
-    with _artwork_lock:
-        cached = _artwork_cache.get(src)
-        if cached:
-            return cached
+    while True:
+        with _artwork_lock:
+            cached = _artwork_cache.get(src)
+            if cached:
+                return cached
+            pending = _artwork_inflight.get(src)
+            if pending is None:
+                event = Event()
+                _artwork_inflight[src] = event
+                break
+        pending.wait(timeout=15)
 
-    candidates: list[str] = []
-    parsed = urlsplit(src)
-    if parsed.path.startswith("/content/"):
-        for host in ARTWORK_MIRROR_HOSTS:
-            candidates.append(f"{host}{parsed.path}")
-    if mirror.startswith("https://") and parsed.path.startswith("/content/"):
-        candidates.append(f"{mirror.rstrip('/')}{parsed.path}")
-    candidates.append(src)
+    try:
+        candidates: list[str] = [src]
+        parsed = urlsplit(src)
+        if parsed.path.startswith("/content/"):
+            if mirror.startswith("https://"):
+                candidates.append(f"{mirror.rstrip('/')}{parsed.path}")
+            for host in ARTWORK_MIRROR_HOSTS:
+                candidates.append(f"{host}{parsed.path}")
+            if parsed.path.endswith("/480x480.jpg"):
+                alt_path = parsed.path[:-12] + "/150x150.jpg"
+                candidates.append(f"{parsed.scheme}://{parsed.netloc}{alt_path}")
+                if mirror.startswith("https://"):
+                    candidates.append(f"{mirror.rstrip('/')}{alt_path}")
 
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        try:
-            req = Request(candidate, headers={
-                "User-Agent": "Resonance/0.1 (+local visual study)",
-                "Accept": "image/*,*/*;q=0.8",
-            })
-            with urlopen(req, timeout=8) as response:
-                content_type = response.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
-                if not content_type.startswith("image/"):
-                    continue
-                data = response.read(MAX_ARTWORK_BYTES + 1)
-                if not data or len(data) > MAX_ARTWORK_BYTES:
-                    continue
-                entry = (content_type, data)
-                with _artwork_lock:
-                    if len(_artwork_cache) > 120:
-                        _artwork_cache.clear()
-                    _artwork_cache[src] = entry
-                return entry
-        except (HTTPError, URLError, TimeoutError, OSError, ValueError):
-            continue
-    return None
+        seen: set[str] = set()
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            try:
+                req = Request(candidate, headers={
+                    "User-Agent": "Resonance/0.1 (+local visual study)",
+                    "Accept": "image/*,*/*;q=0.8",
+                })
+                with urlopen(req, timeout=5) as response:
+                    content_type = response.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+                    if not content_type.startswith("image/"):
+                        continue
+                    data = response.read(MAX_ARTWORK_BYTES + 1)
+                    if not data or len(data) > MAX_ARTWORK_BYTES:
+                        continue
+                    entry = (content_type, data)
+                    with _artwork_lock:
+                        if len(_artwork_cache) > 120:
+                            _artwork_cache.clear()
+                        _artwork_cache[src] = entry
+                    return entry
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+                continue
+        return None
+    finally:
+        with _artwork_lock:
+            done = _artwork_inflight.pop(src, None)
+            if done:
+                done.set()
+
+
+def sample_library_tracks() -> list[dict]:
+    with audius_request("/tracks/trending", {"limit": "60"}) as response:
+        tracks = json.load(response).get("data", [])
+    return [summary for track in tracks if (summary := track_summary(track, require_artwork=True))]
 
 
 def featured_tracks() -> list[dict]:
     global _featured_cache
     with _featured_lock:
-        if _featured_cache and time.monotonic() - _featured_cache[0] < FEATURED_CACHE_SECONDS:
-            return _featured_cache[1]
+        if _featured_cache:
+            cached_at, cached_tracks = _featured_cache
+            ttl = FEATURED_CACHE_SECONDS if len(cached_tracks) >= 24 else 15
+            if time.monotonic() - cached_at < ttl:
+                return cached_tracks
         found: dict[str, dict] = {}
-        with ThreadPoolExecutor(max_workers=len(FEATURED_TRACK_IDS)) as pool:
-            futures = {pool.submit(audius_track, track_id): track_id for track_id in FEATURED_TRACK_IDS}
-            for future in as_completed(futures):
-                track_id = futures[future]
-                try:
-                    summary = track_summary(future.result(), require_artwork=True)
-                    if summary:
-                        summary["title"], summary["artist"] = FEATURED_DISPLAY[track_id]
-                        found[track_id] = summary
-                except (HTTPError, URLError, TimeoutError, KeyError, ValueError) as error:
-                    print(f"[resonance-local] featured track {track_id} unavailable: {error}")
+        try:
+            for track in audius_tracks_batch(FEATURED_TRACK_IDS):
+                summary = track_summary(track, require_artwork=True)
+                if summary:
+                    if summary["id"] in FEATURED_DISPLAY:
+                        summary["title"], summary["artist"] = FEATURED_DISPLAY[summary["id"]]
+                    found[summary["id"]] = summary
+        except (HTTPError, URLError, TimeoutError, KeyError, ValueError) as error:
+            print(f"[resonance-local] batch featured fetch unavailable: {error}")
+
+        missing = [tid for tid in FEATURED_TRACK_IDS if tid not in found]
+        if missing:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {pool.submit(audius_track, track_id): track_id for track_id in missing}
+                for future in as_completed(futures):
+                    track_id = futures[future]
+                    try:
+                        summary = track_summary(future.result(), require_artwork=True)
+                        if summary:
+                            if track_id in FEATURED_DISPLAY:
+                                summary["title"], summary["artist"] = FEATURED_DISPLAY[track_id]
+                            found[track_id] = summary
+                    except (HTTPError, URLError, TimeoutError, KeyError, ValueError) as error:
+                        print(f"[resonance-local] featured track {track_id} unavailable: {error}")
+
         ordered = [found[track_id] for track_id in FEATURED_TRACK_IDS if track_id in found]
+        if len(ordered) < 24:
+            try:
+                for track in sample_library_tracks():
+                    if len(ordered) >= COLLECTION_SIZE:
+                        break
+                    if track["id"] not in found:
+                        ordered.append(track)
+                        found[track["id"]] = track
+            except (HTTPError, URLError, TimeoutError, ValueError) as error:
+                print(f"[resonance-local] collection sample unavailable: {error}")
         if ordered:
             _featured_cache = (time.monotonic(), ordered)
         return ordered

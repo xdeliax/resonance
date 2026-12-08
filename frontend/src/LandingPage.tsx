@@ -12,6 +12,7 @@ export type LibraryTrack = {
 type LandingPageProps = {
   onEnter: (track: LibraryTrack) => void;
   onOpenArtwork: () => void;
+  onSelectPick: (pick: 'strokes' | 'dtmf' | 'starburster') => void;
 };
 
 const TITLE_TREATMENTS = [
@@ -195,7 +196,7 @@ function HeroTitle() {
         <span key={treatment}
           ref={(element) => { wordRefs.current[index] = element; }}
           className={`hero-word hero-word--${treatment}${framesMeasured && frame === index ? ' is-active' : ''}`}
-          style={{ transform: `translate(-50%, -50%) scale(${scales[index] ?? 1})` }}
+          style={{ transform: `translate(-50%, -50%) scale(${scales[index] ?? 1})`, ...(framesMeasured && frame === index && treatment !== 'dotted' ? { textShadow: '12px 12px 0 #171717' } : {}) }}
           aria-hidden="true">
           {treatment === 'dotted' ? <DottedWord /> : 'Resonance'}
         </span>
@@ -209,7 +210,108 @@ function searchMatches(track: LibraryTrack, query: string) {
   return `${track.title} ${track.artist}`.toLocaleLowerCase().includes(normalized);
 }
 
-export function LandingPage({ onEnter, onOpenArtwork }: LandingPageProps) {
+function GalleryArtwork({ src, onFail }: { src: string; onFail: (src: string) => void }) {
+  const [attempt, setAttempt] = useState(0);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+
+  const handleError = () => {
+    if (attempt === 0) {
+      timerRef.current = window.setTimeout(() => setAttempt(1), 800);
+    } else {
+      onFail(src);
+    }
+  };
+
+  const resolvedSrc = attempt === 0 ? src : `${src}${src.includes('?') ? '&' : '?'}retry=1`;
+  return <img src={resolvedSrc} alt="" onError={handleError} />;
+}
+
+function CollectionGallery({ tracks, opacity, speed, onSelect }: { tracks: LibraryTrack[]; opacity: number; speed: number; onSelect: (track: LibraryTrack) => void }) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const [repeatCount, setRepeatCount] = useState(0);
+  const [failedArtworks, setFailedArtworks] = useState<Set<string>>(() => new Set());
+  const filteredTracks = tracks.filter((track) => track.artwork && !failedArtworks.has(track.artwork));
+  const visibleTracks = filteredTracks.length > 0 ? filteredTracks : tracks;
+  const canLoop = repeatCount > 0;
+
+  const markArtworkFailed = (src: string) => {
+    setFailedArtworks((current) => {
+      if (current.has(src)) return current;
+      const next = new Set(current);
+      next.add(src);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    const grid = gridRef.current;
+    if (!viewport || !grid) return;
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let frame = 0;
+    let lastTime = 0;
+    let remainder = 0;
+    let looping = false;
+    let period = 0;
+    const measure = () => {
+      period = grid.offsetWidth;
+      looping = !reducedMotion.matches && period > 0;
+      setRepeatCount(looping ? Math.ceil(viewport.clientWidth / period) : 0);
+    };
+    const move = (time: number) => {
+      const dt = lastTime ? Math.min(0.05, (time - lastTime) / 1000) : 0;
+      lastTime = time;
+      if (looping && speed > 0 && !viewport.matches(':focus-within')) {
+        remainder += dt * speed;
+        const pixels = Math.floor(remainder);
+        if (pixels > 0) {
+          // Each repeated grid has the same layout as the first.
+          viewport.scrollLeft = (viewport.scrollLeft + pixels) % period;
+          remainder -= pixels;
+        }
+      }
+      frame = requestAnimationFrame(move);
+    };
+
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(grid);
+    reducedMotion.addEventListener('change', measure);
+    measure();
+    frame = requestAnimationFrame(move);
+    return () => {
+      observer.disconnect();
+      reducedMotion.removeEventListener('change', measure);
+      cancelAnimationFrame(frame);
+    };
+  }, [visibleTracks.length, speed]);
+
+  const renderCards = (repeat = false) => visibleTracks.map((track) => (
+    <button className="gallery-card" key={track.id} type="button" onClick={() => onSelect(track)}
+      tabIndex={repeat ? -1 : undefined} onMouseDown={repeat ? (event) => event.preventDefault() : undefined} aria-label={`Open ${track.title} by ${track.artist} in the canvas`}>
+      <span className="gallery-print">{track.artwork && <GalleryArtwork src={track.artwork} onFail={markArtworkFailed} />}</span>
+      <span className="gallery-caption" title={track.title}>{track.title}</span>
+    </button>
+  ));
+
+  return (
+    <div className={`collection-viewport${canLoop ? ' collection-viewport-looping' : ''}`} ref={viewportRef} style={{ opacity: opacity / 100 }}>
+      <div className="collection-grid" ref={gridRef}>{renderCards()}</div>
+      {Array.from({ length: repeatCount }, (_, index) => (
+        <div className="collection-grid" aria-hidden="true" key={index}>{renderCards(true)}</div>
+      ))}
+    </div>
+  );
+}
+
+export function LandingPage({ onEnter, onOpenArtwork, onSelectPick }: LandingPageProps) {
+  const [galleryOpacity] = useState(80);
+  const [gallerySpeed] = useState(70);
   const [featured, setFeatured] = useState<LibraryTrack[]>([]);
   const [featuredError, setFeaturedError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -219,15 +321,47 @@ export function LandingPage({ onEnter, onOpenArtwork }: LandingPageProps) {
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    fetch('/api/library/featured').then(async (response) => {
+    const controller = new AbortController();
+    const loadTracks = async (url: string) => {
+      const response = await fetch(url, { signal: controller.signal });
       const data = await response.json() as { tracks?: LibraryTrack[]; error?: string };
       if (!response.ok) throw new Error(data.error ?? 'The collection is unavailable.');
-      if (!cancelled) setFeatured(data.tracks ?? []);
-    }).catch((reason: unknown) => {
-      if (!cancelled) setFeaturedError(reason instanceof Error ? reason.message : 'The collection is unavailable.');
-    });
-    return () => { cancelled = true; };
+      return data.tracks ?? [];
+    };
+
+    async function loadCollection() {
+      let curated: LibraryTrack[] = [];
+      let featuredFailure: string | null = null;
+      try {
+        curated = await loadTracks('/api/library/featured');
+      } catch (reason) {
+        featuredFailure = reason instanceof Error ? reason.message : 'The collection is unavailable.';
+      }
+      if (controller.signal.aborted) return;
+
+      setFeatured(curated);
+      if (curated.length < 24) {
+        // Older backends and upstream failures can return only the curated six.
+        const samples = await Promise.allSettled(['jazz', 'house', 'ambient', 'rock'].map((genre) =>
+          loadTracks(`/api/library/search?q=${genre}`)));
+        if (controller.signal.aborted) return;
+        const tracks = new Map(curated.map((track) => [track.id, track]));
+        const batches = samples.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+        // Interleave the searches so the first screen samples several styles.
+        const longestBatch = Math.max(0, ...batches.map((batch) => batch.length));
+        for (let index = 0; index < longestBatch && tracks.size < 36; index += 1) {
+          for (const batch of batches) {
+            const track = batch[index];
+            if (track?.artwork && !tracks.has(track.id) && tracks.size < 36) tracks.set(track.id, track);
+          }
+        }
+        setFeatured([...tracks.values()]);
+        if (!tracks.size) setFeaturedError(featuredFailure ?? 'The collection is unavailable.');
+      }
+    }
+
+    void loadCollection();
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -285,8 +419,10 @@ export function LandingPage({ onEnter, onOpenArtwork }: LandingPageProps) {
     <main className="landing-shell">
       {nav}
       <section className="landing-hero" id="top" aria-label="Resonance introduction">
-        <p className="hero-eyebrow">AN INTERACTIVE AUDIOVISUAL EXPERIENCE</p>
-        <HeroTitle />
+        <div className="hero-content">
+          <p className="hero-eyebrow">AN INTERACTIVE AUDIOVISUAL EXPERIENCE</p>
+          <HeroTitle />
+        </div>
         <div className="hero-search-wrap">
           <form className="hero-search" role="search" onSubmit={submitSearch}>
             <label className="sr-only" htmlFor="song-search">Search for a song</label>
@@ -297,7 +433,7 @@ export function LandingPage({ onEnter, onOpenArtwork }: LandingPageProps) {
             <div className="hero-search-results" id="song-search-results" aria-live="polite">
               {results.map((track) => (
                 <button key={track.id} type="button" onClick={() => selectTrack(track)}>
-                  {track.artwork && <img src={track.artwork} alt="" loading="lazy" />}
+                  {track.artwork && <img src={track.artwork} alt="" onError={(event) => { event.currentTarget.style.display = 'none'; }} />}
                   <span><strong>{track.title}</strong><small>{track.artist}</small></span>
                   <ArrowUpRight size={17} aria-hidden="true" />
                 </button>
@@ -308,15 +444,23 @@ export function LandingPage({ onEnter, onOpenArtwork }: LandingPageProps) {
             </div>
           )}
         </div>
+        <section className="collection" id="collection" aria-label="Track collection">
+          {featuredError && <p className="collection-error" role="status">{featuredError}</p>}
+          {!featuredError && featured.length === 0 && <p className="collection-loading">LOADING THE COLLECTION…</p>}
+          {featured.length > 0 && <CollectionGallery tracks={featured} opacity={galleryOpacity} speed={gallerySpeed} onSelect={selectTrack} />}
+        </section>
       </section>
-      <section className="collection" id="collection" aria-labelledby="collection-heading">
-        {featuredError && <p className="collection-error" role="status">{featuredError}</p>}
-        {!featuredError && featured.length === 0 && <p className="collection-loading">LOADING THE COLLECTION…</p>}
-        <div className="collection-grid">
-          {featured.map((track, index) => (
-            <button className="gallery-card" key={track.id} type="button" onClick={() => selectTrack(track)} aria-label={`Open ${track.title} by ${track.artist} in the canvas`}>
-              <span className="gallery-print">{track.artwork && <img src={track.artwork} alt="" loading="lazy" />}</span>
-              <span className="gallery-caption"><strong>{track.title}</strong><span>{String(index + 1).padStart(2, '0')}</span></span>
+      <section className="delia-picks" aria-labelledby="delia-picks-heading">
+        <div className="delia-picks-heading"><h2 id="delia-picks-heading">DELIA’S PICKS</h2></div>
+        <div className="delia-picks-grid">
+          {([
+            ['strokes', 'THE ADULTS ARE TALKING', 'THE STROKES', '/assets/cover1.jpeg'],
+            ['dtmf', 'DTMF', 'BAD BUNNY', '/assets/dtmf-cover.jpg'],
+            ['starburster', 'STARBURSTER', 'FONTAINES D.C.', '/assets/starburster-cover.jpg'],
+          ] as const).map(([key, title, artist, cover]) => (
+            <button className="pick-card" key={key} type="button" onClick={() => onSelectPick(key)}>
+              <span className="pick-art"><img src={cover} alt={`${title} cover art`} /></span>
+              <span className="pick-title">{title}</span><span className="pick-artist">{artist}</span>
             </button>
           ))}
         </div>
@@ -328,11 +472,16 @@ export function LandingPage({ onEnter, onOpenArtwork }: LandingPageProps) {
           <p>An album cover can feel like a still from a film that doesn’t exist. It gives you a color, a place, the suggestion of a story continuing just outside the frame. You return to it each time the song plays. The picture is always waiting, exactly as you left it.</p>
           <p>Then it moves.</p>
           <p>Its colors loosen and drift into the dark. The music draws them into forms that gather, break, and disappear. You move, and the picture takes another turn. There is no final image. Only the one taking shape while you’re here.</p>
-          <p className="about-signoff">This is Resonance.</p>
-          <button type="button" onClick={onOpenArtwork}>FOLLOW THE SOUND<ArrowUpRight size={18} aria-hidden="true" /></button>
+          <p className="about-signoff">
+            <a href="/canvas" onClick={(event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              onOpenArtwork();
+            }}>This is Resonance.<ArrowUpRight size={18} aria-hidden="true" /></a>
+          </p>
         </div>
       </section>
-      <footer className="landing-footer"><span>RESONANCE</span><span>AN AUDIOVISUAL STUDY</span></footer>
+      <footer className="landing-footer"><span>RESONANCE</span><span>AN AUDIOVISUAL EXPERIENCE</span></footer>
     </main>
   );
 }
