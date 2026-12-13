@@ -31,7 +31,12 @@ function assertOrderedTimes(values: unknown, duration: number, label: string): a
   }
 }
 
-export async function validateMatchingAnalysis(parsed: unknown, audio: File): Promise<AudioAnalysis> {
+export async function sha256Hex(audio: File): Promise<string> {
+  const hashBuffer = await crypto.subtle.digest('SHA-256', await audio.arrayBuffer());
+  return Array.from(new Uint8Array(hashBuffer), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function validateMatchingAnalysis(parsed: unknown, audio: File, knownHash?: string): Promise<AudioAnalysis> {
   if (!parsed || typeof parsed !== 'object') throw new Error('The analysis file is missing its data.');
   const data = parsed as Partial<AudioAnalysis>;
   if (data.schemaVersion !== 1 || !data.audio || !data.analysis || !data.features) {
@@ -101,8 +106,7 @@ export async function validateMatchingAnalysis(parsed: unknown, audio: File): Pr
   }
   if (!/^[a-f\d]{64}$/i.test(data.audio.sha256)) throw new Error('Analysis file has no valid audio hash.');
 
-  const hashBuffer = await crypto.subtle.digest('SHA-256', await audio.arrayBuffer());
-  const hash = Array.from(new Uint8Array(hashBuffer), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const hash = knownHash ?? await sha256Hex(audio);
   if (hash.toLowerCase() !== data.audio.sha256.toLowerCase()) {
     throw new Error('This analysis belongs to a different audio file. Load the matching audio, then its JSON analysis.');
   }

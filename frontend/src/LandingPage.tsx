@@ -380,7 +380,7 @@ export function LandingPage({ onEnter, onOpenArtwork, onSelectPick }: LandingPag
       setSearchError(null);
       try {
         const response = await fetch(`/api/library/search?q=${encodeURIComponent(trimmed)}`, { signal: controller.signal });
-        if (response.status === 404) throw new Error('Restart the local app to enable song search.');
+        if (response.status === 404) throw new Error('Song search is currently unavailable.');
         const data = await response.json() as { tracks?: LibraryTrack[]; error?: string };
         if (!response.ok) throw new Error(data.error ?? 'Search is unavailable.');
         const ids = new Set(local.map((track) => track.id));

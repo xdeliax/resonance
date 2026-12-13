@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Pause, Play } from 'lucide-react';
 import { type ArtworkSettings } from './artwork';
 import { LocalAudioTrack, type AudioFeatures } from './audio';
-import { validateMatchingAnalysis, type AudioAnalysis } from './analysis';
+import { sha256Hex, validateMatchingAnalysis, type AudioAnalysis } from './analysis';
+import { analyzeAudioInBrowser } from './clientAnalysis';
 import { analyzeCover, type CoverVisualProfile } from './coverProfile';
 import { CoverProfilePreview } from './CoverProfilePreview';
 import { FlowStudyArtwork } from './flowStudy';
@@ -469,10 +470,20 @@ export default function App() {
     try {
       const response = await fetch(`/api/library/audio?id=${encodeURIComponent(item.id)}`, { signal: controller.signal });
       if (!response.ok) {
-        const result = await response.json() as { error?: string };
+        const result = await response.json().catch(() => ({})) as { error?: string };
         throw new Error(result.error ?? 'Could not load this track.');
       }
-      const blob = await response.blob();
+      const contentType = response.headers.get('content-type') ?? '';
+      let blob: Blob;
+      if (contentType.includes('application/json')) {
+        const { url } = await response.json() as { url?: string };
+        if (!url) throw new Error('Track stream URL was unavailable.');
+        const streamResponse = await fetch(url, { signal: controller.signal });
+        if (!streamResponse.ok) throw new Error('Could not download this track stream.');
+        blob = await streamResponse.blob();
+      } else {
+        blob = await response.blob();
+      }
       if (selectionId !== selectionIdRef.current) return;
       const file = new File([blob], `${item.id}.mp3`, { type: 'audio/mpeg' });
       const track = audioTrackRef.current;
@@ -568,38 +579,64 @@ export default function App() {
     const work = (async () => {
       setAnalyzing(true);
       try {
-      const response = await fetch('/api/analyze', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Audio-File-Name': encodeURIComponent(trackFile.name),
-        },
-        body: trackFile,
-      });
-      const result: unknown = await response.json();
-      if (!response.ok) {
-        const message = result && typeof result === 'object' && 'error' in result ? String(result.error) : 'Local analysis failed.';
-        throw new Error(message);
+        const hash = await sha256Hex(trackFile);
+        let resolved: AudioAnalysis | null = null;
+
+        // 1. Check static precomputed Beat This! analyses bundled with the app.
+        try {
+          const cached = await fetch(`/analysis/${hash}.json`);
+          if (cached.ok && (cached.headers.get('content-type') ?? '').includes('application/json')) {
+            const parsed: unknown = await cached.json();
+            resolved = await validateMatchingAnalysis(parsed, trackFile, hash);
+          }
+        } catch {
+          // Fall through to backend or client analyzer.
+        }
+
+        // 2. Try local or configured Python analysis server when available.
+        const analysisApiBase = (import.meta.env.VITE_ANALYSIS_API_URL as string | undefined)?.replace(/\/$/, '') ?? '';
+        if (!resolved && (import.meta.env.DEV || analysisApiBase)) {
+          try {
+            const response = await fetch(`${analysisApiBase}/api/analyze`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'X-Audio-File-Name': encodeURIComponent(trackFile.name),
+              },
+              body: trackFile,
+            });
+            if (response.ok) {
+              const result: unknown = await response.json();
+              resolved = await validateMatchingAnalysis(result, trackFile, hash);
+            }
+          } catch {
+            // Fall through to in-browser Web Audio analyzer.
+          }
+        }
+
+        // 3. In-browser fallback analyzer for arbitrary uploads / uncached streams on Vercel.
+        if (!resolved) {
+          resolved = await analyzeAudioInBrowser(trackFile, hash);
+        }
+
+        if (audioFileRef.current !== trackFile) {
+          throw new Error('The selected track changed during analysis. Run analysis again for the current track.');
+        }
+        audioTrack.setAnalysis(resolved);
+        if (artworkRef.current instanceof Flow04Artwork) artworkRef.current.setAnalysis(resolved);
+        setAnalysis(resolved);
+        setAudioError(null);
+        return true;
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : 'Audio analysis failed.';
+        if (audioFileRef.current === trackFile) setAudioError(message);
+        return false;
+      } finally {
+        if (audioFileRef.current === trackFile) {
+          setAnalyzing(false);
+          analysisPromiseRef.current = null;
+        }
       }
-      if (audioFileRef.current !== trackFile) throw new Error('The selected track changed during analysis. Run analysis again for the current track.');
-      const matched = await validateMatchingAnalysis(result, trackFile);
-      audioTrack.setAnalysis(matched);
-      if (artworkRef.current instanceof Flow04Artwork) artworkRef.current.setAnalysis(matched);
-      setAnalysis(matched);
-      setAudioError(null);
-      return true;
-    } catch (reason) {
-      const message = reason instanceof TypeError
-        ? 'Could not reach the local analysis service. Start the app with npm run dev and confirm backend/.venv is installed.'
-        : reason instanceof Error ? reason.message : 'Local audio analysis failed.';
-      if (audioFileRef.current === trackFile) setAudioError(message);
-      return false;
-    } finally {
-      if (audioFileRef.current === trackFile) {
-        setAnalyzing(false);
-        analysisPromiseRef.current = null;
-      }
-    }
     })();
     analysisPromiseRef.current = work;
     return work;
